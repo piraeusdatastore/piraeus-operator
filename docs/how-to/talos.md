@@ -50,6 +50,17 @@ $ talosctl -n <NODE_IP> read /sys/module/drbd/parameters/usermode_helper
 disabled
 ```
 
+If [TLS is enabled for DRBD replication](./drbd-tls.md), it is also necessary to load the `tls` kernel module for the kernel TLS offload to function:
+
+```yaml
+machine:
+  kernel:
+    modules:
+      - name: tls
+```
+
+This module is included Talos by default and does not require an additional extension to enable.
+
 ## Configure the DRBD Module Loader
 
 To change the DRBD Module Loader, so that it uses the modules provided by system extension, apply the following
