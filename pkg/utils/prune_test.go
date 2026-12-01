@@ -2,6 +2,7 @@ package utils_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -139,13 +140,27 @@ func TestPruneResources(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			err := utils.PruneResources(context.Background(), cl, tcase.owner, "", resm, &corev1.ServiceAccount{})
+			deleted, err := utils.PruneResourcesReportDeleted(context.Background(), cl, tcase.owner, "", resm, &corev1.ServiceAccount{})
 			assert.NoError(t, err)
 
 			var accounts corev1.ServiceAccountList
 			err = cl.List(context.Background(), &accounts)
 			assert.NoError(t, err)
 			AssertEqualResources(t, tcase.remaining, accounts.Items)
+
+			var expectedDeleted, actualDeleted []string
+			for _, o := range Initial {
+				if !slices.Contains(tcase.remaining, o.GetName()) {
+					expectedDeleted = append(expectedDeleted, o.GetName())
+				}
+			}
+
+			for _, o := range deleted {
+				assert.Equal(t, "ServiceAccount", o.GetKind())
+				actualDeleted = append(actualDeleted, o.GetName())
+			}
+
+			assert.ElementsMatch(t, expectedDeleted, actualDeleted)
 		})
 	}
 }

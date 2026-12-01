@@ -14,14 +14,22 @@ import (
 
 // PruneResources removes all resources that are controlled by the given controller, but that should (no longer) exist.
 func PruneResources(ctx context.Context, cl client.Client, controller client.Object, namespace string, toKeep resmap.ResMap, kindsToPrune ...client.Object) error {
+	_, err := PruneResourcesReportDeleted(ctx, cl, controller, namespace, toKeep, kindsToPrune...)
+	return err
+}
+
+// PruneResourcesReportDeleted works like PruneResources, and returns the resources it deleted.
+func PruneResourcesReportDeleted(ctx context.Context, cl client.Client, controller client.Object, namespace string, toKeep resmap.ResMap, kindsToPrune ...client.Object) ([]unstructured.Unstructured, error) {
+	var deleted []unstructured.Unstructured
+
 	for _, kind := range kindsToPrune {
 		gvks, _, err := cl.Scheme().ObjectKinds(kind)
 		if err != nil {
-			return err
+			return deleted, err
 		}
 
 		if len(gvks) < 1 {
-			return fmt.Errorf("'%T' is not known in scheme", kind)
+			return deleted, fmt.Errorf("'%T' is not known in scheme", kind)
 		}
 
 		u := &unstructured.UnstructuredList{}
@@ -33,7 +41,7 @@ func PruneResources(ctx context.Context, cl client.Client, controller client.Obj
 				continue
 			}
 
-			return err
+			return deleted, err
 		}
 
 		for _, item := range u.Items {
@@ -48,10 +56,12 @@ func PruneResources(ctx context.Context, cl client.Client, controller client.Obj
 
 			err := cl.Delete(ctx, &item)
 			if err != nil {
-				return err
+				return deleted, err
 			}
+
+			deleted = append(deleted, item)
 		}
 	}
 
-	return nil
+	return deleted, nil
 }

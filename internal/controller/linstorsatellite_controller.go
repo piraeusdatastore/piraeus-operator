@@ -34,10 +34,12 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -186,6 +188,12 @@ func (r *LinstorSatelliteReconciler) reconcileAppliedResource(ctx context.Contex
 	}
 
 	for _, res := range resMap.Resources() {
+		if lsatellite.GetDeletionTimestamp() != nil && res.GetKind() == certmanagerv1.CertificateKind {
+			// deleteSatellite removes the Certificate, and then the Secret cert-manager issued for it. Applying it
+			// again would make cert-manager issue a new Secret that is left behind.
+			continue
+		}
+
 		raw, err := res.Map()
 		if err != nil {
 			return err
@@ -203,15 +211,120 @@ func (r *LinstorSatelliteReconciler) reconcileAppliedResource(ctx context.Contex
 		}
 	}
 
-	err = utils.PruneResources(ctx, r.Client, lsatellite, r.Namespace, resMap,
+	kindsToPrune := []client.Object{
 		&appsv1.DaemonSet{},
 		&corev1.Pod{},
 		&corev1.ConfigMap{},
 		&corev1.Secret{},
-		&certmanagerv1.Certificate{},
-	)
+	}
+	if lsatellite.GetDeletionTimestamp() == nil {
+		// On deletion, deleteSatellite removes the Certificate, followed by the Secret cert-manager issued for it.
+		kindsToPrune = append(kindsToPrune, &certmanagerv1.Certificate{})
+	}
+
+	deleted, err := utils.PruneResourcesReportDeleted(ctx, r.Client, lsatellite, r.Namespace, resMap, kindsToPrune...)
 	if err != nil {
 		return err
+	}
+
+	for i := range deleted {
+		if deleted[i].GetKind() == certmanagerv1.CertificateKind && deleted[i].GetName() == internalTLSCertificateName(lsatellite) {
+			// The internal TLS Certificate is no longer wanted. Remove the Secret cert-manager issued for it, too.
+			err = r.pruneCertManagerSecrets(ctx, lsatellite)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// internalTLSCertificateName returns the name of the cert-manager Certificate rendered for the satellite's internal TLS.
+func internalTLSCertificateName(lsatellite *piraeusiov1.LinstorSatellite) string {
+	return "linstor-satellite" + satelliteResourceNameSuffix(lsatellite.Name, lsatellite.Spec.ResourceNameSuffixSeparator)
+}
+
+// internalTLSSecretName returns the name of the Secret the satellite uses for internal TLS, or "" if internal TLS is
+// not configured.
+func internalTLSSecretName(lsatellite *piraeusiov1.LinstorSatellite) string {
+	if lsatellite.Spec.InternalTLS == nil {
+		return ""
+	}
+
+	if lsatellite.Spec.InternalTLS.SecretName != "" {
+		return lsatellite.Spec.InternalTLS.SecretName
+	}
+
+	return lsatellite.Name + "-tls"
+}
+
+// deleteInternalTLSCertificate removes the cert-manager Certificate rendered for the satellite, and the Secret
+// cert-manager issued for it. It returns true once both are gone, so the finalizer can be removed.
+//
+// The Certificate would be garbage collected together with the satellite anyway, but it has to go first: otherwise
+// cert-manager would issue the Secret again right after we delete it. If a Certificate was deleted, it reports false,
+// so the Secret is pruned again on the next reconcile, in case cert-manager was in the middle of issuing it.
+func (r *LinstorSatelliteReconciler) deleteInternalTLSCertificate(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) (bool, error) {
+	cert := &unstructured.Unstructured{}
+	cert.SetGroupVersionKind(certmanagerv1.SchemeGroupVersion.WithKind(certmanagerv1.CertificateKind))
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: internalTLSCertificateName(lsatellite)}, cert)
+	switch {
+	case k8serrors.IsNotFound(err) || meta.IsNoMatchError(err):
+		return true, r.pruneCertManagerSecrets(ctx, lsatellite)
+	case err != nil:
+		return false, err
+	case !metav1.IsControlledBy(cert, lsatellite):
+		// Not ours, so neither is the Secret it manages.
+		return true, nil
+	}
+
+	r.log.Info("Deleting internal TLS Certificate", "certificate", cert.GetName())
+
+	err = r.Client.Delete(ctx, cert, client.Preconditions{UID: ptr.To(cert.GetUID())})
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return false, err
+	}
+
+	return false, r.pruneCertManagerSecrets(ctx, lsatellite)
+}
+
+// pruneCertManagerSecrets removes the Secrets cert-manager issued for the satellite's internal TLS Certificate. It
+// must only be called once that Certificate is gone or about to go.
+//
+// cert-manager does not set an owner reference on the Secrets it writes (unless started with
+// --enable-certificate-owner-ref), so they are not garbage collected together with the Certificate. Without this,
+// one Secret is left behind for every removed node.
+//
+// cert-manager marks the Secrets it writes with an annotation naming the Certificate. Only such Secrets are removed,
+// so a Secret provided by the user is never touched. If internal TLS no longer uses cert-manager, but still
+// references the Secret cert-manager issued, the Secret is kept, too: the user may have taken it over.
+func (r *LinstorSatelliteReconciler) pruneCertManagerSecrets(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) error {
+	certName := internalTLSCertificateName(lsatellite)
+
+	keep := ""
+	if lsatellite.Spec.InternalTLS != nil && lsatellite.Spec.InternalTLS.CertManager == nil {
+		keep = internalTLSSecretName(lsatellite)
+	}
+
+	var secrets corev1.SecretList
+	err := r.Client.List(ctx, &secrets, client.InNamespace(r.Namespace))
+	if err != nil {
+		return err
+	}
+
+	for i := range secrets.Items {
+		secret := &secrets.Items[i]
+		if secret.Annotations[certmanagerv1.CertificateNameKey] != certName || secret.Name == keep {
+			continue
+		}
+
+		r.log.Info("Deleting Secret issued by cert-manager for removed Certificate", "secret", secret.Name, "certificate", certName)
+
+		err := r.Client.Delete(ctx, secret, client.Preconditions{UID: ptr.To(secret.UID)})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return err
+		}
 	}
 
 	return nil
@@ -754,6 +867,11 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 			return false, err
 		}
 
+		done, err := r.deleteInternalTLSCertificate(ctx, lsatellite)
+		if err != nil || !done {
+			return false, err
+		}
+
 		r.log.Info("Removing finalizer from Satellite without cluster")
 		controllerutil.RemoveFinalizer(lsatellite, vars.SatelliteFinalizer)
 		err = r.Client.Update(ctx, lsatellite)
@@ -801,6 +919,11 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		}
 	case "", piraeusiov1.DeletionPolicyRetain:
 		r.log.Info("Nothing to do for deletion of satellite with 'Retain' deletion policy")
+	}
+
+	done, err := r.deleteInternalTLSCertificate(ctx, lsatellite)
+	if err != nil || !done {
+		return false, err
 	}
 
 	controllerutil.RemoveFinalizer(lsatellite, vars.SatelliteFinalizer)

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fix the dead link to the v1 to v2 upgrade guide in the Helm chart's "Refusing to upgrade from v1 deployment" error.
+- Delete the Secret cert-manager issued for a satellite's internal TLS Certificate when the LinstorSatellite is
+  deleted or stops using cert-manager. cert-manager does not set an owner reference on these Secrets, so one Secret
+  was left behind for every removed node.
 
 ## [v2.12.1] - 2026-10-28
 
