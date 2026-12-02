@@ -2,6 +2,7 @@ package linstorhelper
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -40,7 +41,20 @@ var (
 	resourceCaches sync.Map
 	// rateLimiters stores the rate limiter for clients, mapping base url to rate limiter instance.
 	rateLimiters sync.Map
+
+	// transportsMu protects transports.
+	transportsMu sync.Mutex
+	// transports stores the HTTP transport for TLS clients, mapping the client secret to a transport instance.
+	transports = map[types.NamespacedName]*cachedTransport{}
 )
+
+// transportIdleConnTimeout is how long an idle connection to the LINSTOR Controller is kept open.
+const transportIdleConnTimeout = 90 * time.Second
+
+type cachedTransport struct {
+	fingerprint [sha256.Size]byte
+	transport   *http.Transport
+}
 
 // PerClusterNodeCache creates a node cache for each distinct cluster.
 //
@@ -117,16 +131,12 @@ func NewClientForCluster(ctx context.Context, cl client.Client, namespace string
 			return nil, err
 		}
 
-		tlsConfig, err := secretToTlsConfig(&secret, caRoot)
+		transport, err := transportForSecret(&secret, caRoot)
 		if err != nil {
 			return nil, err
 		}
 
-		opts = append(opts, lapi.HTTPClient(&http.Client{
-			Transport: &http.Transport{
-				TLSClientConfig: tlsConfig,
-			},
-		}))
+		opts = append(opts, lapi.HTTPClient(&http.Client{Transport: transport}))
 	}
 
 	opts = append(opts,
@@ -163,6 +173,55 @@ func extractSchemeAndPort(svc *corev1.Service) (string, int32, bool) {
 	}
 
 	return scheme, port, found
+}
+
+// transportForSecret returns an HTTP transport using the TLS material from the secret.
+//
+// Client(s) using the same secret share a transport, so connections to the LINSTOR Controller are reused instead of
+// leaving a new idle connection behind on every reconcile. When the TLS material changes, the previous transport is
+// replaced and its idle connections are closed.
+func transportForSecret(secret *corev1.Secret, caRoot []byte) (*http.Transport, error) {
+	key := types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}
+	fingerprint := tlsFingerprint(secret, caRoot)
+
+	transportsMu.Lock()
+	defer transportsMu.Unlock()
+
+	cached, ok := transports[key]
+	if ok && cached.fingerprint == fingerprint {
+		return cached.transport, nil
+	}
+
+	tlsConfig, err := secretToTlsConfig(secret, caRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig: tlsConfig,
+		IdleConnTimeout: transportIdleConnTimeout,
+	}
+
+	if ok {
+		cached.transport.CloseIdleConnections()
+	}
+
+	transports[key] = &cachedTransport{fingerprint: fingerprint, transport: transport}
+
+	return transport, nil
+}
+
+func tlsFingerprint(secret *corev1.Secret, caRoot []byte) [sha256.Size]byte {
+	h := sha256.New()
+	for _, b := range [][]byte{[]byte(secret.Type), secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey], secret.Data["ca.crt"], caRoot} {
+		_, _ = fmt.Fprintf(h, "%d:", len(b))
+		_, _ = h.Write(b)
+	}
+
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+
+	return sum
 }
 
 func secretToTlsConfig(secret *corev1.Secret, caRoot []byte) (*tls.Config, error) {

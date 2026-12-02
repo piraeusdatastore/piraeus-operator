@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fix the dead link to the v1 to v2 upgrade guide in the Helm chart's "Refusing to upgrade from v1 deployment" error.
+- Fix the Operator opening a new TLS connection to the LINSTOR Controller on every reconcile and keeping it open, which
+  increased memory usage of the Operator over time.
 
 ## [v2.12.1] - 2026-10-28
 

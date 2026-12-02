@@ -103,6 +103,7 @@ func TestNewClientForCluster(t *testing.T) {
 				lapi.Controllers([]string{"https://other-cluster.example.com:3371"}),
 				lapi.HTTPClient(&http.Client{Transport: &http.Transport{
 					TLSClientConfig: tlsConfig,
+					IdleConnTimeout: 90 * time.Second,
 				}}),
 				lapi.UserAgent(vars.OperatorName + "/" + vars.Version),
 			},
@@ -189,7 +190,7 @@ func TestNewClientForCluster(t *testing.T) {
 			existingSecret: "client-secret",
 			expectedOptions: []lapi.Option{
 				lapi.BaseURL(&url.URL{Scheme: "https", Host: "test-cluster-service.test.svc:3371"}),
-				lapi.HTTPClient(&http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig}}),
+				lapi.HTTPClient(&http.Client{Transport: &http.Transport{TLSClientConfig: tlsConfig, IdleConnTimeout: 90 * time.Second}}),
 				lapi.UserAgent(vars.OperatorName + "/" + vars.Version),
 			},
 		},
@@ -230,6 +231,42 @@ func TestNewClientForCluster(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTransportForSecret(t *testing.T) {
+	t.Parallel()
+
+	_, secretData := testTlsConfig(t)
+	_, rotatedSecretData := testTlsConfig(t)
+
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "transport-client-secret", Namespace: "test"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       secretData,
+	}
+
+	first, err := linstorhelper.TransportForSecret(secret, nil)
+	require.NoError(t, err)
+
+	again, err := linstorhelper.TransportForSecret(secret.DeepCopy(), nil)
+	require.NoError(t, err)
+	assert.Same(t, first, again, "expected the transport to be reused for the same TLS material")
+
+	other := secret.DeepCopy()
+	other.Name = "other-client-secret"
+	otherTransport, err := linstorhelper.TransportForSecret(other, nil)
+	require.NoError(t, err)
+	assert.NotSame(t, first, otherTransport, "expected a separate transport for a different secret")
+
+	rotatedSecret := secret.DeepCopy()
+	rotatedSecret.Data = rotatedSecretData
+	rotated, err := linstorhelper.TransportForSecret(rotatedSecret, nil)
+	require.NoError(t, err)
+	assert.NotSame(t, first, rotated, "expected a new transport after the TLS material changed")
+
+	again, err = linstorhelper.TransportForSecret(rotatedSecret.DeepCopy(), nil)
+	require.NoError(t, err)
+	assert.Same(t, rotated, again, "expected the new transport to be reused")
 }
 
 func testTlsConfig(t *testing.T) (*tls.Config, map[string][]byte) {
