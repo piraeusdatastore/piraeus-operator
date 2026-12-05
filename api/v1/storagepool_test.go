@@ -4,6 +4,10 @@ import (
 	"slices"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+
 	piraeusiov1 "github.com/piraeusdatastore/piraeus-operator/v2/api/v1"
 )
 
@@ -59,6 +63,77 @@ func TestLinstorStoragePool_BackendProbeCommand(t *testing.T) {
 			got := tt.pool.BackendProbeCommand()
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("BackendProbeCommand() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLinstorStoragePoolSource_Validate(t *testing.T) {
+	t.Parallel()
+
+	claim := func(name string, mode corev1.PersistentVolumeMode) piraeusiov1.LinstorStoragePoolPersistentVolumeClaim {
+		result := piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+			Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: name},
+		}
+		if mode != "" {
+			result.Spec.VolumeMode = &mode
+		}
+		return result
+	}
+
+	tests := []struct {
+		name   string
+		source piraeusiov1.LinstorStoragePoolSource
+		want   []string
+	}{
+		{
+			name:   "host devices",
+			source: piraeusiov1.LinstorStoragePoolSource{HostDevices: []string{"/dev/sdb"}},
+		},
+		{
+			name: "claims",
+			source: piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+				claim("disk1", ""), claim("disk2", corev1.PersistentVolumeBlock),
+			}},
+		},
+		{
+			name: "no source",
+			want: []string{"spec.source"},
+		},
+		{
+			name: "host devices and claims",
+			source: piraeusiov1.LinstorStoragePoolSource{
+				HostDevices:            []string{"/dev/sdb"},
+				PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{claim("disk1", "")},
+			},
+			want: []string{"spec.source"},
+		},
+		{
+			name: "invalid and duplicate claim names, filesystem mode",
+			source: piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+				claim("Disk_1", ""), claim("disk", ""), claim("disk", ""), claim("fs", corev1.PersistentVolumeFilesystem),
+			}},
+			want: []string{
+				"spec.source.persistentVolumeClaims.0.metadata.name",
+				"spec.source.persistentVolumeClaims.2.metadata.name",
+				"spec.source.persistentVolumeClaims.3.spec.volumeMode",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			errs := tt.source.Validate(nil, sets.New[string](), field.NewPath("spec", "source"))
+
+			var got []string
+			for _, err := range errs {
+				got = append(got, err.Field)
+			}
+
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Validate() error fields = %v, want %v (errors: %v)", got, tt.want, errs)
 			}
 		})
 	}

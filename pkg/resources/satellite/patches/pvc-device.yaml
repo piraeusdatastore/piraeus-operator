@@ -1,0 +1,36 @@
+---
+- target:
+    group: apps
+    version: v1
+    kind: DaemonSet
+    name: linstor-satellite-pvc
+  patch: |
+    apiVersion: apps/v1
+    kind: DaemonSet
+    metadata:
+      name: linstor-satellite-pvc
+    spec:
+      template:
+        spec:
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchFields:
+                      - key: metadata.name
+                        operator: In
+                        values:
+                          - $NODE_NAME
+          initContainers:
+            - name: copy-pvc-device
+              volumeDevices:
+                - name: pvc
+                  devicePath: $DEVICE_PATH
+          volumes:
+            - name: pvc
+              persistentVolumeClaim:
+                claimName: $CLAIM_NAME
+            - name: pvc-devices
+              hostPath:
+                path: $DEVICE_DIR
+                type: DirectoryOrCreate
