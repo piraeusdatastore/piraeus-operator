@@ -55,7 +55,8 @@ of LINSTOR resources and LINSTOR will keep necessary information such as device 
 Satellite when it is recreated.
 
 This is the default policy, as it is the least disruptive policies in Clusters that have a fixed set of Nodes, or
-clusters where Nodes are only added but not removed.
+clusters where Nodes are only added but not removed. PersistentVolumeClaims and holder DaemonSets created for
+`source.persistentVolumeClaims` are retained.
 
 ### `Evacuate` Policy
 
@@ -101,6 +102,7 @@ In order to keep potential fail-over times short, Piraeus Datastore performs the
 8. If using ClusterAPI, the `pre-terminate.delete.hook.machine.cluster.x-k8s.io/linstor-wait-for-complete-evacuation`
    annotation on the Machine is removed, letting ClusterAPI proceed with shutting down the node.
 9. The Satellite is removed from LINSTOR.
+10. Any PersistentVolumeClaims and holder DaemonSets created for `source.persistentVolumeClaims` are deleted.
 
 #### Limiting Concurrent Evacuations
 
@@ -124,6 +126,10 @@ any resources on it are removed.
 
     Using the `Delete` policy will cause the Satellite to be removed immediately, regardless of any current volume
     migration operations.
+
+PersistentVolumeClaims and holder DaemonSets created for `source.persistentVolumeClaims` are deleted only if the
+Kubernetes Node object no longer exists. If the Node still exists, the Operator keeps them so the kernel does not lose
+devices that may still be in use.
 
 ## Satellite Evacuation when using ClusterAPI
 
