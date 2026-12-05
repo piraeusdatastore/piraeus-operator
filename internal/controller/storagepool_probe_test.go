@@ -41,9 +41,13 @@ func constExecutor(stdout string, err error) func([]string) (string, string, err
 
 // backendAndDeviceExecutor answers the backend probe with backendOut/backendErr and the source-device probe like
 // "stat" would: it echoes the requested devices that are in presentDevices and, if any are absent, also returns a
-// non-zero exit error.
+// non-zero exit error. The signature probe finds nothing, like on empty devices.
 func backendAndDeviceExecutor(backendOut string, backendErr error, presentDevices []string) func([]string) (string, string, error) {
 	return func(command []string) (string, string, error) {
+		if command[0] == "blkid" {
+			return "", "", utilexec.CodeExitError{Err: errors.New("exit status 2"), Code: blkidNothingFound}
+		}
+
 		// The source-device probe is executed as `stat -L -c %n <dev>...`.
 		if len(command) >= 4 && command[0] == "stat" {
 			var present []string
@@ -169,6 +173,51 @@ func TestMissingSourceDevices(t *testing.T) {
 	}
 }
 
+// withSignature wraps an executor so that the signature probe finds a zpool label on every device.
+func withSignature(next func([]string) (string, string, error)) func([]string) (string, string, error) {
+	return func(command []string) (string, string, error) {
+		if command[0] == "blkid" {
+			return "tank\nzfs_member\n", "", nil
+		}
+		return next(command)
+	}
+}
+
+func TestDevicesWithData(t *testing.T) {
+	t.Parallel()
+
+	nothingFound := utilexec.CodeExitError{Err: errors.New("exit status 2"), Code: blkidNothingFound}
+	ambivalent := utilexec.CodeExitError{Err: errors.New("exit status 8"), Code: blkidAmbivalent}
+
+	tests := []struct {
+		name     string
+		stdout   string
+		execErr  error
+		wantUsed []string
+		wantErr  bool
+	}{
+		{name: "empty", execErr: nothingFound},
+		{name: "zpool", stdout: "tank\nzfs_member\n", wantUsed: []string{"/dev/sdb (tank zfs_member)"}},
+		{name: "more than one signature", execErr: ambivalent, wantUsed: []string{"/dev/sdb (more than one signature)"}},
+		{name: "probe failure", execErr: errors.New("exec failed"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			used, err := devicesWithData(context.Background(), &fakeExecutor{fn: constExecutor(tt.stdout, tt.execErr)}, "ns", "pod", []string{"/dev/sdb"})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("devicesWithData() err = %v, wantErr %v", err, tt.wantErr)
+			}
+
+			if !slices.Equal(used, tt.wantUsed) {
+				t.Errorf("used = %v, want %v", used, tt.wantUsed)
+			}
+		})
+	}
+}
+
 func TestReconcileStoragePools(t *testing.T) {
 	t.Parallel()
 
@@ -233,6 +282,21 @@ func TestReconcileStoragePools(t *testing.T) {
 			wantErr:             true,
 			wantRegistered:      false,
 			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with claim device that contains data is not created",
+			pool:                lvmWithClaim,
+			exec:                withSignature(backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/piraeus-pvc/disk1.node1"})),
+			wantErr:             true,
+			wantRegistered:      false,
+			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with host device that contains data still creates device pool",
+			pool:                lvmWithSource,
+			exec:                withSignature(backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/sdb"})),
+			wantRegistered:      true,
+			wantDevicePoolCalls: 1,
 		},
 		{
 			name: "source device probe failure is reported without creating device pool",

@@ -844,6 +844,20 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 					continue
 				}
 
+				// LINSTOR forces "zpool create", so it would overwrite data on the volume of a claim, for example a
+				// zpool that the node did not import, or a retained volume that is bound again. Use empty volumes only.
+				if len(pool.Source.PersistentVolumeClaims) > 0 {
+					used, err := devicesWithData(ctx, r.PodExecutor, r.Namespace, pod.Name, sourceDevices)
+					if err != nil {
+						errs = append(errs, fmt.Errorf("failed to check source devices for storage pool %q: %w", pool.Name, err))
+						continue
+					}
+					if len(used) > 0 {
+						errs = append(errs, fmt.Errorf("storage pool %q not created: source device(s) %v on node %q already contain data, which the Operator does not overwrite", pool.Name, used, lsatellite.Name))
+						continue
+					}
+				}
+
 				// CreateDevicePool also registers the storage pool in LINSTOR.
 				err = lc.Nodes.CreateDevicePool(ctx, lsatellite.Name, lapi.PhysicalStorageCreate{
 					ProviderKind:         pool.ProviderKind(),

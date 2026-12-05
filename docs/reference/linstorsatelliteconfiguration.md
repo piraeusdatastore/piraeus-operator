@@ -217,7 +217,8 @@ in the Operator namespace named `<template name><separator><node name>` (using
 [`resourceNameSuffixSeparator`](#specresourcenamesuffixseparator)) with `volumeMode: Block`, together with a holder
 DaemonSet named `linstor-satellite-pvc<separator><claim name>` that exposes the block device at
 `/dev/piraeus-pvc/<claim name>`. For zonal or node-local storage, use a StorageClass with
-`volumeBindingMode: WaitForFirstConsumer`.
+`volumeBindingMode: WaitForFirstConsumer`. The Operator only creates storage pools on empty PersistentVolumeClaim
+volumes and reports any detected `blkid` signature in the Satellite's `Configured` condition.
 
 The Operator deletes storage pool PersistentVolumeClaims and holder DaemonSets only after Satellite removal under
 [`Evacuate`](#specdeletionpolicy), or under `Delete` when the Kubernetes Node no longer exists. With `Retain`, or
