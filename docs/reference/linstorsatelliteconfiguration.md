@@ -231,6 +231,9 @@ block device, the Operator runs `pvresize` for `lvmPool` and `lvmThinPool`, or `
 `zfsThinPool`, and reconnects the node in LINSTOR. For `lvmThinPool`, only the Volume Group grows; extend the thin
 pool and its metadata manually.
 
+For design details, attachment requirements, and lifecycle behavior, see
+[Storage Pools on PersistentVolumeClaims](../explanation/pvc-storage-pools.md).
+
 Before registering a storage pool, the Operator probes the node to check whether the backing Volume Group or
 ZFS pool already exists:
 
