@@ -1,0 +1,63 @@
+---
+# Holds one PersistentVolumeClaim of a storage pool on the node. DRBD and LVM on the host use the device also while
+# the satellite restarts, so the device must not depend on the satellite Pod: when the last Pod using a claim stops,
+# Kubernetes can detach the volume (for example log out of iSCSI) while the host still uses it.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: linstor-satellite-pvc
+  labels:
+    app.kubernetes.io/component: linstor-satellite-pvc
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: linstor-satellite-pvc
+  # A restart detaches the device, so changes only apply when the Pod is deleted, for example on node restart.
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: linstor-satellite-pvc
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: system-node-critical
+      # The Pod must run wherever the satellite runs, so it tolerates all taints of its node.
+      tolerations:
+        - operator: Exists
+      initContainers:
+        # The container runtime does not create volumeDevices in containers that mount the host /dev, such as the
+        # satellite. This container receives the block device instead, and copies the device node to the host
+        # directory, where the satellite finds it through its /dev mount.
+        - name: copy-pvc-device
+          image: linstor-satellite
+          command:
+            - sh
+            - -exc
+            - |
+              for DEVICE in /pvc/*; do
+                cp --archive --dereference --remove-destination "$DEVICE" /host-pvc/
+              done
+          securityContext:
+            readOnlyRootFilesystem: true
+            seLinuxOptions:
+              type: spc_t
+              level: s0
+            capabilities:
+              add:
+                - MKNOD
+          volumeMounts:
+            - name: pvc-devices
+              mountPath: /host-pvc
+      containers:
+        - name: hold
+          image: linstor-satellite
+          command:
+            - sleep
+            - infinity
+          securityContext:
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL

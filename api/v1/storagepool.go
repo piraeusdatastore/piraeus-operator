@@ -10,7 +10,9 @@ import (
 
 	lclient "github.com/LINBIT/golinstor/client"
 	"golang.org/x/exp/slices"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -258,6 +260,64 @@ type LinstorStoragePoolSource struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinItems:=1
 	HostDevices []string `json:"hostDevices,omitempty"`
+
+	// PersistentVolumeClaims is a list of templates for PersistentVolumeClaims used to configure the given pool.
+	// For every template, the Operator creates one PersistentVolumeClaim per Satellite and attaches it as raw block
+	// device. The Operator deletes these PersistentVolumeClaims only after it removed the Satellite from LINSTOR, and
+	// no node can use them any more: after evacuation, or with the "Delete" deletion policy after the node is gone.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MinItems:=1
+	PersistentVolumeClaims []LinstorStoragePoolPersistentVolumeClaim `json:"persistentVolumeClaims,omitempty"`
+}
+
+type LinstorStoragePoolPersistentVolumeClaim struct {
+	Metadata LinstorStoragePoolPersistentVolumeClaimMetadata `json:"metadata"`
+
+	// Spec of the PersistentVolumeClaim. The volume mode is always "Block".
+	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
+}
+
+type LinstorStoragePoolPersistentVolumeClaimMetadata struct {
+	// Name of the template. The PersistentVolumeClaim of a Satellite uses the name with the Satellite name as suffix.
+	Name string `json:"name"`
+}
+
+// withoutStorageRequests returns a copy of the source without the requested storage of the claims.
+func (s *LinstorStoragePoolSource) withoutStorageRequests() *LinstorStoragePoolSource {
+	if s == nil {
+		return nil
+	}
+
+	result := s.DeepCopy()
+	for i := range result.PersistentVolumeClaims {
+		requests := result.PersistentVolumeClaims[i].Spec.Resources.Requests
+		delete(requests, corev1.ResourceStorage)
+		if len(requests) == 0 {
+			result.PersistentVolumeClaims[i].Spec.Resources.Requests = nil
+		}
+	}
+
+	return result
+}
+
+// BackendGrowCommand returns the command that grows the backend of the storage pool to the size of the device, after
+// the device grew. It returns nil for storage pools without a device backend. For LVM thin pools, it only grows the
+// Volume Group: extending the thin pool also needs a decision on the size of its metadata.
+func (p *LinstorStoragePool) BackendGrowCommand(device string) []string {
+	switch {
+	case p.LvmPool != nil, p.LvmThinPool != nil:
+		// The kubelet attaches a loop device to every mapped block volume, so LVM sees each PV twice, and refuses to
+		// change a Volume Group with duplicate PVs. Like LINSTOR, only let LVM see the devices of the claims: all of
+		// them, because a Volume Group with PVs on more than one claim is incomplete without the others.
+		filter := fmt.Sprintf(`devices { filter = [ "a|^%s/|", "r|.*|" ] }`, path.Dir(device))
+		return []string{"pvresize", "--config", filter, device}
+	case p.ZfsPool != nil, p.ZfsThinPool != nil:
+		// "zpool online" matches the device path literally, but a pool imported at boot knows the device by another
+		// path. Use the GUID of the vdev from the ZFS label on the device instead.
+		return []string{"sh", "-c", `zpool online -e "$1" "$(blkid -p -o value -s UUID_SUB "$2")"`, "sh", p.PoolName(), device}
+	default:
+		return nil
+	}
 }
 
 func (l *LinstorStoragePoolFile) DirectoryOrDefault(name string) string {
@@ -299,14 +359,52 @@ func (s *LinstorStoragePoolSource) Validate(oldSP *LinstorStoragePool, knownDevi
 	}
 
 	if oldSP != nil {
-		if !reflect.DeepEqual(s, oldSP.Source) {
+		// The requested storage of claims can increase, to grow the storage pool. Nothing else can change.
+		if !reflect.DeepEqual(s.withoutStorageRequests(), oldSP.Source.withoutStorageRequests()) {
 			return field.ErrorList{
-				field.Forbidden(fieldPrefix, "Cannot change source"),
+				field.Forbidden(fieldPrefix, "Cannot change source, except to increase the requested storage of persistentVolumeClaims"),
+			}
+		}
+
+		for j := range s.PersistentVolumeClaims {
+			newSize := s.PersistentVolumeClaims[j].Spec.Resources.Requests.Storage()
+			oldSize := oldSP.Source.PersistentVolumeClaims[j].Spec.Resources.Requests.Storage()
+			if newSize.Cmp(*oldSize) < 0 {
+				return field.ErrorList{
+					field.Forbidden(fieldPrefix.Child("persistentVolumeClaims", strconv.Itoa(j), "spec", "resources", "requests", "storage"), "Cannot decrease the requested storage"),
+				}
 			}
 		}
 	}
 
 	var result field.ErrorList
+
+	if s.HostDevices != nil && s.PersistentVolumeClaims != nil {
+		result = append(result, field.Forbidden(
+			fieldPrefix,
+			"Must specify exactly 1 type of storage pool source",
+		))
+	}
+
+	for j := range s.PersistentVolumeClaims {
+		pvcPrefix := fieldPrefix.Child("persistentVolumeClaims", strconv.Itoa(j))
+		name := s.PersistentVolumeClaims[j].Metadata.Name
+
+		for _, msg := range validation.IsDNS1123Label(name) {
+			result = append(result, field.Invalid(pvcPrefix.Child("metadata", "name"), name, msg))
+		}
+
+		// Template names share the set with device paths: a valid name never starts with "/", so they cannot collide.
+		if knownDevices.Has(name) {
+			result = append(result, field.Duplicate(pvcPrefix.Child("metadata", "name"), name))
+		}
+
+		knownDevices.Insert(name)
+
+		if mode := s.PersistentVolumeClaims[j].Spec.VolumeMode; mode != nil && *mode != corev1.PersistentVolumeBlock {
+			result = append(result, field.NotSupported(pvcPrefix.Child("spec", "volumeMode"), *mode, []corev1.PersistentVolumeMode{corev1.PersistentVolumeBlock}))
+		}
+	}
 
 	if s.HostDevices != nil {
 		for j, src := range s.HostDevices {
@@ -335,7 +433,7 @@ func (s *LinstorStoragePoolSource) Validate(oldSP *LinstorStoragePool, knownDevi
 
 			knownDevices.Insert(src)
 		}
-	} else {
+	} else if s.PersistentVolumeClaims == nil {
 		result = append(result, field.Required(
 			fieldPrefix,
 			"Must specify exactly 1 type of storage pool source",

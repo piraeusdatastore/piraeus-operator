@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	utilexec "k8s.io/client-go/util/exec"
@@ -80,4 +81,45 @@ func missingSourceDevices(ctx context.Context, exec podexec.Executor, namespace,
 	}
 
 	return missing, nil
+}
+
+// Exit codes of "blkid -p", see blkid(8).
+const (
+	blkidNothingFound = 2
+	blkidAmbivalent   = 8
+)
+
+// devicesWithData probes the node and returns the devices that contain a signature, such as a filesystem, an LVM
+// physical volume or a zpool, each with the type and label that blkid reports. A non-nil error means the probe was
+// inconclusive.
+func devicesWithData(ctx context.Context, exec podexec.Executor, namespace, podName string, devices []string) ([]string, error) {
+	var used []string
+	for _, dev := range devices {
+		stdout, stderr, err := exec.Exec(ctx, namespace, podName, vars.SatelliteContainerName, []string{"blkid", "-p", "-o", "value", "-s", "TYPE", "-s", "LABEL", dev})
+
+		var exitErr utilexec.CodeExitError
+		switch {
+		case err == nil:
+			used = append(used, fmt.Sprintf("%s (%s)", dev, strings.Join(strings.Fields(stdout), " ")))
+		case errors.As(err, &exitErr) && exitErr.ExitStatus() == blkidAmbivalent:
+			used = append(used, fmt.Sprintf("%s (more than one signature)", dev))
+		case errors.As(err, &exitErr) && exitErr.ExitStatus() == blkidNothingFound:
+		default:
+			return nil, fmt.Errorf("signature probe on %s failed (stderr: %q): %w", dev, strings.TrimSpace(stderr), err)
+		}
+	}
+
+	return used, nil
+}
+
+// deviceSize returns the size in bytes of the block device, as the node sees it.
+func deviceSize(ctx context.Context, exec podexec.Executor, namespace, podName, device string) (int64, error) {
+	command := []string{"blockdev", "--getsize64", device}
+
+	stdout, stderr, err := exec.Exec(ctx, namespace, podName, vars.SatelliteContainerName, command)
+	if err != nil {
+		return 0, fmt.Errorf("device size probe %v failed (stderr: %q): %w", command, strings.TrimSpace(stderr), err)
+	}
+
+	return strconv.ParseInt(strings.TrimSpace(stdout), 10, 64)
 }

@@ -11,12 +11,16 @@ import (
 	lapi "github.com/LINBIT/golinstor/client"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilexec "k8s.io/client-go/util/exec"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	piraeusiov1 "github.com/piraeusdatastore/piraeus-operator/v2/api/v1"
 	"github.com/piraeusdatastore/piraeus-operator/v2/pkg/fakelinstor"
 	"github.com/piraeusdatastore/piraeus-operator/v2/pkg/linstorhelper"
+	"github.com/piraeusdatastore/piraeus-operator/v2/pkg/vars"
 )
 
 type fakeExecutor struct {
@@ -37,9 +41,13 @@ func constExecutor(stdout string, err error) func([]string) (string, string, err
 
 // backendAndDeviceExecutor answers the backend probe with backendOut/backendErr and the source-device probe like
 // "stat" would: it echoes the requested devices that are in presentDevices and, if any are absent, also returns a
-// non-zero exit error.
+// non-zero exit error. The signature probe finds nothing, like on empty devices.
 func backendAndDeviceExecutor(backendOut string, backendErr error, presentDevices []string) func([]string) (string, string, error) {
 	return func(command []string) (string, string, error) {
+		if command[0] == "blkid" {
+			return "", "", utilexec.CodeExitError{Err: errors.New("exit status 2"), Code: blkidNothingFound}
+		}
+
 		// The source-device probe is executed as `stat -L -c %n <dev>...`.
 		if len(command) >= 4 && command[0] == "stat" {
 			var present []string
@@ -165,6 +173,51 @@ func TestMissingSourceDevices(t *testing.T) {
 	}
 }
 
+// withSignature wraps an executor so that the signature probe finds a zpool label on every device.
+func withSignature(next func([]string) (string, string, error)) func([]string) (string, string, error) {
+	return func(command []string) (string, string, error) {
+		if command[0] == "blkid" {
+			return "tank\nzfs_member\n", "", nil
+		}
+		return next(command)
+	}
+}
+
+func TestDevicesWithData(t *testing.T) {
+	t.Parallel()
+
+	nothingFound := utilexec.CodeExitError{Err: errors.New("exit status 2"), Code: blkidNothingFound}
+	ambivalent := utilexec.CodeExitError{Err: errors.New("exit status 8"), Code: blkidAmbivalent}
+
+	tests := []struct {
+		name     string
+		stdout   string
+		execErr  error
+		wantUsed []string
+		wantErr  bool
+	}{
+		{name: "empty", execErr: nothingFound},
+		{name: "zpool", stdout: "tank\nzfs_member\n", wantUsed: []string{"/dev/sdb (tank zfs_member)"}},
+		{name: "more than one signature", execErr: ambivalent, wantUsed: []string{"/dev/sdb (more than one signature)"}},
+		{name: "probe failure", execErr: errors.New("exec failed"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			used, err := devicesWithData(context.Background(), &fakeExecutor{fn: constExecutor(tt.stdout, tt.execErr)}, "ns", "pod", []string{"/dev/sdb"})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("devicesWithData() err = %v, wantErr %v", err, tt.wantErr)
+			}
+
+			if !slices.Equal(used, tt.wantUsed) {
+				t.Errorf("used = %v, want %v", used, tt.wantUsed)
+			}
+		})
+	}
+}
+
 func TestReconcileStoragePools(t *testing.T) {
 	t.Parallel()
 
@@ -176,6 +229,13 @@ func TestReconcileStoragePools(t *testing.T) {
 	lvmNoSource := piraeusiov1.LinstorStoragePool{
 		Name:    "pool1",
 		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
+	}
+	lvmWithClaim := piraeusiov1.LinstorStoragePool{
+		Name:    "pool1",
+		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
+		Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+			{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk1"}},
+		}},
 	}
 
 	tests := []struct {
@@ -207,6 +267,36 @@ func TestReconcileStoragePools(t *testing.T) {
 			wantErr:             true,
 			wantRegistered:      false,
 			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with claim creates device pool from the copied device node",
+			pool:                lvmWithClaim,
+			exec:                backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/piraeus-pvc/disk1.node1"}),
+			wantRegistered:      true,
+			wantDevicePoolCalls: 1,
+		},
+		{
+			name:                "backend missing with claim device not copied yet is not created",
+			pool:                lvmWithClaim,
+			exec:                backendAndDeviceExecutor("  vg0\n", nil, nil),
+			wantErr:             true,
+			wantRegistered:      false,
+			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with claim device that contains data is not created",
+			pool:                lvmWithClaim,
+			exec:                withSignature(backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/piraeus-pvc/disk1.node1"})),
+			wantErr:             true,
+			wantRegistered:      false,
+			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with host device that contains data still creates device pool",
+			pool:                lvmWithSource,
+			exec:                withSignature(backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/sdb"})),
+			wantRegistered:      true,
+			wantDevicePoolCalls: 1,
 		},
 		{
 			name: "source device probe failure is reported without creating device pool",
@@ -265,6 +355,7 @@ func TestReconcileStoragePools(t *testing.T) {
 			}
 
 			r := &LinstorSatelliteReconciler{
+				Client:      crfake.NewClientBuilder().Build(),
 				Namespace:   "ns",
 				log:         logr.Discard(),
 				PodExecutor: &fakeExecutor{fn: tt.exec},
@@ -313,6 +404,7 @@ func TestReconcileStoragePoolsSharedSpace(t *testing.T) {
 	}
 
 	r := &LinstorSatelliteReconciler{
+		Client:      crfake.NewClientBuilder().Build(),
 		Namespace:   "ns",
 		log:         logr.Discard(),
 		PodExecutor: &fakeExecutor{fn: constExecutor("  vg1\n", nil)},
@@ -351,5 +443,86 @@ func TestReconcileStoragePoolsSharedSpace(t *testing.T) {
 	}
 	if !registered.ExternalLocking {
 		t.Errorf("external locking not set on registered storage pool")
+	}
+}
+
+func TestGrowStoragePool(t *testing.T) {
+	t.Parallel()
+
+	pool := piraeusiov1.LinstorStoragePool{
+		Name:    "pool1",
+		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
+		Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+			{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk1"}},
+		}},
+	}
+	lsatellite := &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns"}}
+
+	tests := []struct {
+		name           string
+		annotation     string
+		deviceSize     string
+		wantGrow       bool
+		wantGrown      bool
+		wantAnnotation string
+	}{
+		{name: "expanded claim grows the pool", annotation: "1Gi", deviceSize: "2147483648", wantGrow: true, wantGrown: true, wantAnnotation: "2Gi"},
+		{name: "new pool records its capacity", deviceSize: "2147483648", wantGrow: true, wantAnnotation: "2Gi"},
+		{name: "device not expanded on the node yet", annotation: "1Gi", deviceSize: "1073741824", wantAnnotation: "1Gi"},
+		{name: "pool already covers the claim", annotation: "2Gi", deviceSize: "2147483648", wantAnnotation: "2Gi"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "disk1.node1", Namespace: "ns"},
+				Status:     corev1.PersistentVolumeClaimStatus{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")}},
+			}
+			if tt.annotation != "" {
+				pvc.Annotations = map[string]string{vars.StoragePoolCapacityAnnotation: tt.annotation}
+			}
+
+			cl := crfake.NewClientBuilder().WithObjects(pvc).Build()
+
+			var commands [][]string
+			exec := &fakeExecutor{fn: func(command []string) (string, string, error) {
+				commands = append(commands, command)
+				if command[0] == "blockdev" {
+					return tt.deviceSize + "\n", "", nil
+				}
+				return "", "", nil
+			}}
+
+			r := &LinstorSatelliteReconciler{Client: cl, Namespace: "ns", log: logr.Discard(), PodExecutor: exec}
+
+			grown, err := r.growStoragePool(context.Background(), lsatellite, &pool, pod)
+			if err != nil {
+				t.Fatalf("growStoragePool() err = %v", err)
+			}
+
+			if grown != tt.wantGrown {
+				t.Errorf("growStoragePool() grown = %v, want %v", grown, tt.wantGrown)
+			}
+
+			grew := slices.ContainsFunc(commands, func(command []string) bool {
+				return command[0] == "pvresize" && command[len(command)-1] == "/dev/piraeus-pvc/disk1.node1"
+			})
+			if grew != tt.wantGrow {
+				t.Errorf("pvresize ran = %v, want %v (commands: %v)", grew, tt.wantGrow, commands)
+			}
+
+			var got corev1.PersistentVolumeClaim
+			err = cl.Get(context.Background(), client.ObjectKeyFromObject(pvc), &got)
+			if err != nil {
+				t.Fatalf("failed to get claim: %v", err)
+			}
+
+			if got.Annotations[vars.StoragePoolCapacityAnnotation] != tt.wantAnnotation {
+				t.Errorf("annotation = %q, want %q", got.Annotations[vars.StoragePoolCapacityAnnotation], tt.wantAnnotation)
+			}
+		})
 	}
 }
