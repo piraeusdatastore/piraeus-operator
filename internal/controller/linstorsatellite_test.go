@@ -10,12 +10,14 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	piraeusiov1 "github.com/piraeusdatastore/piraeus-operator/v2/api/v1"
@@ -258,6 +260,59 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 					g.Expect(container.Image).To(ContainSubstring("quay.io/piraeusdatastore/piraeus-server:"))
 					g.Expect(container.VolumeDevices).To(ConsistOf(HaveField("DevicePath", "/pvc/"+claimName)))
 				}
+			}).Should(Succeed())
+		})
+
+		It("should expand PersistentVolumeClaims when their template requests more storage", func(ctx context.Context) {
+			storageClass := &storagev1.StorageClass{
+				ObjectMeta:           metav1.ObjectMeta{Name: "expandable"},
+				Provisioner:          "example.com/csi",
+				AllowVolumeExpansion: ptr.To(true),
+			}
+			Expect(k8sClient.Create(ctx, storageClass)).To(Succeed())
+			DeferCleanup(func(ctx context.Context) {
+				Expect(k8sClient.Delete(ctx, storageClass)).To(Succeed())
+			})
+
+			applySize := func(size string) {
+				err := k8sClient.Patch(ctx, &piraeusiov1.LinstorSatellite{
+					TypeMeta:   TypeMeta,
+					ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName},
+					Spec: piraeusiov1.LinstorSatelliteSpec{
+						StoragePools: []piraeusiov1.LinstorStoragePool{{
+							Name:    "pool1",
+							LvmPool: &piraeusiov1.LinstorStoragePoolLvm{},
+							Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{{
+								Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "grow"},
+								Spec: corev1.PersistentVolumeClaimSpec{
+									StorageClassName: ptr.To("expandable"),
+									AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+									Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}},
+								},
+							}}},
+						}},
+					},
+				}, client.Apply, client.FieldOwner("test"), client.ForceOwnership)
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			applySize("1Gi")
+
+			// Only bound claims can be expanded.
+			var pvc corev1.PersistentVolumeClaim
+			Eventually(func() error {
+				return k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "grow." + ExampleNodeName}, &pvc)
+			}).Should(Succeed())
+			pvc.Status.Phase = corev1.ClaimBound
+			pvc.Status.Capacity = corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}
+			Expect(k8sClient.Status().Update(ctx, &pvc)).To(Succeed())
+
+			applySize("3Gi")
+
+			Eventually(func(g Gomega) {
+				err := k8sClient.Get(ctx, client.ObjectKeyFromObject(&pvc), &pvc)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(pvc.Spec.Resources.Requests.Storage().String()).To(Equal("3Gi"))
 			}).Should(Succeed())
 		})
 

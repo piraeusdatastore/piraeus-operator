@@ -224,6 +224,12 @@ The Operator deletes storage pool PersistentVolumeClaims and holder DaemonSets o
 when removing a pool from the configuration, delete them manually. See
 [Satellite Deletion Policies](../explanation/deletion-policies.md).
 
+To grow a PVC-backed storage pool, increase `resources.requests.storage` in its template on a StorageClass with
+`allowVolumeExpansion: true`. Decreases and other changes to `source` are rejected. After the node sees the larger
+block device, the Operator runs `pvresize` for `lvmPool` and `lvmThinPool`, or `zpool online -e` for `zfsPool` and
+`zfsThinPool`, and reconnects the node in LINSTOR. For `lvmThinPool`, only the Volume Group grows; extend the thin
+pool and its metadata manually.
+
 Before registering a storage pool, the Operator probes the node to check whether the backing Volume Group or
 ZFS pool already exists:
 

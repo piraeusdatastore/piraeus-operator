@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
@@ -134,6 +135,80 @@ func TestLinstorStoragePoolSource_Validate(t *testing.T) {
 
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("Validate() error fields = %v, want %v (errors: %v)", got, tt.want, errs)
+			}
+		})
+	}
+}
+
+func TestLinstorStoragePoolSource_ValidateUpdate(t *testing.T) {
+	t.Parallel()
+
+	source := func(size, storageClass string) *piraeusiov1.LinstorStoragePoolSource {
+		return &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{{
+			Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk"},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: &storageClass,
+				Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)}},
+			},
+		}}}
+	}
+	old := &piraeusiov1.LinstorStoragePool{Name: "pool1", LvmPool: &piraeusiov1.LinstorStoragePoolLvm{}, Source: source("10Gi", "sc")}
+
+	tests := []struct {
+		name   string
+		source *piraeusiov1.LinstorStoragePoolSource
+		want   []string
+	}{
+		{name: "unchanged", source: source("10Gi", "sc")},
+		{name: "increase storage", source: source("20Gi", "sc")},
+		{name: "decrease storage", source: source("5Gi", "sc"), want: []string{"spec.source.persistentVolumeClaims.0.spec.resources.requests.storage"}},
+		{name: "change storage class", source: source("10Gi", "other"), want: []string{"spec.source"}},
+		{name: "replace claims with host devices", source: &piraeusiov1.LinstorStoragePoolSource{HostDevices: []string{"/dev/sdb"}}, want: []string{"spec.source"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got []string
+			for _, err := range tt.source.Validate(old, sets.New[string](), field.NewPath("spec", "source")) {
+				got = append(got, err.Field)
+			}
+
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Validate() error fields = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLinstorStoragePool_BackendGrowCommand(t *testing.T) {
+	t.Parallel()
+
+	const device = "/dev/piraeus-pvc/disk.node1"
+	lvm := []string{"pvresize", "--config", `devices { filter = [ "a|^/dev/piraeus-pvc/|", "r|.*|" ] }`, device}
+	zfs := func(zpool string) []string {
+		return []string{"sh", "-c", `zpool online -e "$1" "$(blkid -p -o value -s UUID_SUB "$2")"`, "sh", zpool, device}
+	}
+
+	tests := []struct {
+		name string
+		pool piraeusiov1.LinstorStoragePool
+		want []string
+	}{
+		{name: "lvm", pool: piraeusiov1.LinstorStoragePool{Name: "pool1", LvmPool: &piraeusiov1.LinstorStoragePoolLvm{}}, want: lvm},
+		{name: "lvm-thin", pool: piraeusiov1.LinstorStoragePool{Name: "pool1", LvmThinPool: &piraeusiov1.LinstorStoragePoolLvmThin{}}, want: lvm},
+		{name: "zfs", pool: piraeusiov1.LinstorStoragePool{Name: "pool1", ZfsPool: &piraeusiov1.LinstorStoragePoolZfs{ZPool: "tank"}}, want: zfs("tank")},
+		{name: "zfs-thin", pool: piraeusiov1.LinstorStoragePool{Name: "pool1", ZfsThinPool: &piraeusiov1.LinstorStoragePoolZfs{}}, want: zfs("pool1")},
+		{name: "file", pool: piraeusiov1.LinstorStoragePool{Name: "pool1", FilePool: &piraeusiov1.LinstorStoragePoolFile{}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := tt.pool.BackendGrowCommand(device); !slices.Equal(got, tt.want) {
+				t.Errorf("BackendGrowCommand() = %v, want %v", got, tt.want)
 			}
 		})
 	}

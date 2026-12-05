@@ -25,6 +25,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	linstor "github.com/LINBIT/golinstor"
@@ -92,7 +93,7 @@ type LinstorSatelliteReconciler struct {
 //+kubebuilder:rbac:groups="",resources=pods;configmaps,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete,namespace=system
 //+kubebuilder:rbac:groups="",resources=pods/exec,verbs=create;get
-//+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete,namespace=system
+//+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete,namespace=system
 //+kubebuilder:rbac:groups="apps",resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
@@ -219,7 +220,42 @@ func (r *LinstorSatelliteReconciler) reconcileAppliedResource(ctx context.Contex
 		return err
 	}
 
+	if lsatellite.GetDeletionTimestamp() == nil {
+		// Expand the claims last: a StorageClass that does not allow expansion must not block the other resources.
+		return r.expandPersistentVolumeClaims(ctx, lsatellite)
+	}
+
 	return nil
+}
+
+// expandPersistentVolumeClaims increases the requested storage of existing claims to the size of their templates.
+func (r *LinstorSatelliteReconciler) expandPersistentVolumeClaims(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) error {
+	var errs []error
+
+	for _, desired := range r.persistentVolumeClaims(lsatellite) {
+		want := desired.Spec.Resources.Requests.Storage()
+
+		var current corev1.PersistentVolumeClaim
+		err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), &current)
+		if err != nil {
+			// A claim created in this reconciliation can be missing from the cache.
+			errs = append(errs, client.IgnoreNotFound(err))
+			continue
+		}
+
+		if want.Cmp(*current.Spec.Resources.Requests.Storage()) <= 0 {
+			continue
+		}
+
+		patch := client.MergeFrom(current.DeepCopy())
+		current.Spec.Resources.Requests[corev1.ResourceStorage] = *want
+		err = r.Client.Patch(ctx, &current, patch)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to expand PersistentVolumeClaim %q: %w", current.Name, err))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite, node *corev1.Node) (resmap.ResMap, resmap.ResMap, error) {
@@ -743,6 +779,7 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 
 	var errs []error
 
+	grown := false
 	for i := range lsatellite.Spec.StoragePools {
 		pool := &lsatellite.Spec.StoragePools[i]
 		expectedPools[pool.Name] = struct{}{}
@@ -842,6 +879,13 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 			existingPool = &p
 		}
 
+		poolGrown, err := r.growStoragePool(ctx, lsatellite, pool, pod)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to grow storage pool %q: %w", pool.Name, err))
+		}
+
+		grown = grown || poolGrown
+
 		modification := linstorhelper.MakePropertiesModification(existingPool.Props, expectedProperties)
 		if modification != nil {
 			err := lc.Nodes.ModifyStoragePool(ctx, existingPool.NodeName, existingPool.StoragePoolName, *modification)
@@ -867,7 +911,71 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 		}
 	}
 
+	if grown {
+		// LINSTOR keeps the capacity of a storage pool until the satellite reports it again, for example on reconnect.
+		err := lc.Nodes.Reconnect(ctx, lsatellite.Name)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to reconnect node to update the storage pool capacity: %w", err))
+		}
+	}
+
 	return errors.Join(errs...)
+}
+
+// growStoragePool grows the backend of the storage pool after its claims were expanded. An annotation on each claim
+// records the capacity that the backend covers, so the grow command only runs after an expansion, once the node
+// sees the bigger device.
+// It reports whether a storage pool grew; recording the capacity of a new claim does not count.
+func (r *LinstorSatelliteReconciler) growStoragePool(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite, pool *piraeusiov1.LinstorStoragePool, pod *corev1.Pod) (bool, error) {
+	if pool.Source == nil {
+		return false, nil
+	}
+
+	grown := false
+	for i := range pool.Source.PersistentVolumeClaims {
+		var pvc corev1.PersistentVolumeClaim
+		err := r.Client.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: persistentVolumeClaimName(lsatellite, &pool.Source.PersistentVolumeClaims[i])}, &pvc)
+		if err != nil {
+			return grown, client.IgnoreNotFound(err)
+		}
+
+		capacity, ok := pvc.Status.Capacity[corev1.ResourceStorage]
+		if !ok || pvc.Annotations[vars.StoragePoolCapacityAnnotation] == capacity.String() {
+			continue
+		}
+
+		device := pvcDeviceDir + "/" + pvc.Name
+
+		size, err := deviceSize(ctx, r.PodExecutor, r.Namespace, pod.Name, device)
+		if err != nil {
+			return grown, err
+		}
+
+		if size < capacity.Value() {
+			// The node does not see the expanded device yet.
+			continue
+		}
+
+		if command := pool.BackendGrowCommand(device); command != nil {
+			_, stderr, err := r.PodExecutor.Exec(ctx, r.Namespace, pod.Name, vars.SatelliteContainerName, command)
+			if err != nil {
+				return grown, fmt.Errorf("%v failed (stderr: %q): %w", command, strings.TrimSpace(stderr), err)
+			}
+		}
+
+		covered := pvc.Annotations[vars.StoragePoolCapacityAnnotation] != ""
+
+		patch := client.MergeFrom(pvc.DeepCopy())
+		metav1.SetMetaDataAnnotation(&pvc.ObjectMeta, vars.StoragePoolCapacityAnnotation, capacity.String())
+		err = r.Client.Patch(ctx, &pvc, patch)
+		if err != nil {
+			return grown, err
+		}
+
+		grown = grown || covered
+	}
+
+	return grown, nil
 }
 
 // maxConcurrentEvacuations returns the cluster-wide limit on simultaneous Satellite evacuations.

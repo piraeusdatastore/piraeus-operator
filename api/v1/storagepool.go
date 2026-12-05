@@ -282,6 +282,44 @@ type LinstorStoragePoolPersistentVolumeClaimMetadata struct {
 	Name string `json:"name"`
 }
 
+// withoutStorageRequests returns a copy of the source without the requested storage of the claims.
+func (s *LinstorStoragePoolSource) withoutStorageRequests() *LinstorStoragePoolSource {
+	if s == nil {
+		return nil
+	}
+
+	result := s.DeepCopy()
+	for i := range result.PersistentVolumeClaims {
+		requests := result.PersistentVolumeClaims[i].Spec.Resources.Requests
+		delete(requests, corev1.ResourceStorage)
+		if len(requests) == 0 {
+			result.PersistentVolumeClaims[i].Spec.Resources.Requests = nil
+		}
+	}
+
+	return result
+}
+
+// BackendGrowCommand returns the command that grows the backend of the storage pool to the size of the device, after
+// the device grew. It returns nil for storage pools without a device backend. For LVM thin pools, it only grows the
+// Volume Group: extending the thin pool also needs a decision on the size of its metadata.
+func (p *LinstorStoragePool) BackendGrowCommand(device string) []string {
+	switch {
+	case p.LvmPool != nil, p.LvmThinPool != nil:
+		// The kubelet attaches a loop device to every mapped block volume, so LVM sees each PV twice, and refuses to
+		// change a Volume Group with duplicate PVs. Like LINSTOR, only let LVM see the devices of the claims: all of
+		// them, because a Volume Group with PVs on more than one claim is incomplete without the others.
+		filter := fmt.Sprintf(`devices { filter = [ "a|^%s/|", "r|.*|" ] }`, path.Dir(device))
+		return []string{"pvresize", "--config", filter, device}
+	case p.ZfsPool != nil, p.ZfsThinPool != nil:
+		// "zpool online" matches the device path literally, but a pool imported at boot knows the device by another
+		// path. Use the GUID of the vdev from the ZFS label on the device instead.
+		return []string{"sh", "-c", `zpool online -e "$1" "$(blkid -p -o value -s UUID_SUB "$2")"`, "sh", p.PoolName(), device}
+	default:
+		return nil
+	}
+}
+
 func (l *LinstorStoragePoolFile) DirectoryOrDefault(name string) string {
 	if l.Directory == "" {
 		return filepath.Join("/var/lib/linstor-pools", name)
@@ -321,9 +359,20 @@ func (s *LinstorStoragePoolSource) Validate(oldSP *LinstorStoragePool, knownDevi
 	}
 
 	if oldSP != nil {
-		if !reflect.DeepEqual(s, oldSP.Source) {
+		// The requested storage of claims can increase, to grow the storage pool. Nothing else can change.
+		if !reflect.DeepEqual(s.withoutStorageRequests(), oldSP.Source.withoutStorageRequests()) {
 			return field.ErrorList{
-				field.Forbidden(fieldPrefix, "Cannot change source"),
+				field.Forbidden(fieldPrefix, "Cannot change source, except to increase the requested storage of persistentVolumeClaims"),
+			}
+		}
+
+		for j := range s.PersistentVolumeClaims {
+			newSize := s.PersistentVolumeClaims[j].Spec.Resources.Requests.Storage()
+			oldSize := oldSP.Source.PersistentVolumeClaims[j].Spec.Resources.Requests.Storage()
+			if newSize.Cmp(*oldSize) < 0 {
+				return field.ErrorList{
+					field.Forbidden(fieldPrefix.Child("persistentVolumeClaims", strconv.Itoa(j), "spec", "resources", "requests", "storage"), "Cannot decrease the requested storage"),
+				}
 			}
 		}
 	}
