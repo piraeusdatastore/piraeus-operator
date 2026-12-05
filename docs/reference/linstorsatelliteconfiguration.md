@@ -216,8 +216,13 @@ from block volumes provided by another StorageClass. For each template, the Oper
 in the Operator namespace named `<template name><separator><node name>` (using
 [`resourceNameSuffixSeparator`](#specresourcenamesuffixseparator)) with `volumeMode: Block`, together with a holder
 DaemonSet named `linstor-satellite-pvc<separator><claim name>` that exposes the block device at
-`/dev/piraeus-pvc/<claim name>`. Claims and holder DaemonSets are not deleted automatically when a Satellite or pool
-is removed. For zonal or node-local storage, use a StorageClass with `volumeBindingMode: WaitForFirstConsumer`.
+`/dev/piraeus-pvc/<claim name>`. For zonal or node-local storage, use a StorageClass with
+`volumeBindingMode: WaitForFirstConsumer`.
+
+The Operator deletes storage pool PersistentVolumeClaims and holder DaemonSets only after Satellite removal under
+[`Evacuate`](#specdeletionpolicy), or under `Delete` when the Kubernetes Node no longer exists. With `Retain`, or
+when removing a pool from the configuration, delete them manually. See
+[Satellite Deletion Policies](../explanation/deletion-policies.md).
 
 Before registering a storage pool, the Operator probes the node to check whether the backing Volume Group or
 ZFS pool already exists:

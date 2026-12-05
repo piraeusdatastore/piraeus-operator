@@ -262,8 +262,9 @@ type LinstorStoragePoolSource struct {
 	HostDevices []string `json:"hostDevices,omitempty"`
 
 	// PersistentVolumeClaims is a list of templates for PersistentVolumeClaims used to configure the given pool.
-	// For every template, the Operator creates one PersistentVolumeClaim per Satellite and attaches it as a raw
-	// block device.
+	// For every template, the Operator creates one PersistentVolumeClaim per Satellite and attaches it as raw block
+	// device. The Operator deletes these PersistentVolumeClaims only after it removed the Satellite from LINSTOR, and
+	// no node can use them any more: after evacuation, or with the "Delete" deletion policy after the node is gone.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinItems:=1
 	PersistentVolumeClaims []LinstorStoragePoolPersistentVolumeClaim `json:"persistentVolumeClaims,omitempty"`

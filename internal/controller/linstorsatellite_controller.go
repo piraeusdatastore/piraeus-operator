@@ -92,7 +92,7 @@ type LinstorSatelliteReconciler struct {
 //+kubebuilder:rbac:groups="",resources=pods;configmaps,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete,namespace=system
 //+kubebuilder:rbac:groups="",resources=pods/exec,verbs=create;get
-//+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create,namespace=system
+//+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete,namespace=system
 //+kubebuilder:rbac:groups="apps",resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
@@ -432,7 +432,7 @@ func (r *LinstorSatelliteReconciler) persistentVolumeClaims(lsatellite *piraeusi
 }
 
 // reconcilePersistentVolumeClaims creates the PersistentVolumeClaims of the storage pool sources. It never updates
-// or deletes them: they hold the storage pool data.
+// them, and only deletePersistentVolumeClaims deletes them: they hold the storage pool data.
 func (r *LinstorSatelliteReconciler) reconcilePersistentVolumeClaims(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) error {
 	for _, pvc := range r.persistentVolumeClaims(lsatellite) {
 		err := r.Client.Create(ctx, pvc)
@@ -442,6 +442,26 @@ func (r *LinstorSatelliteReconciler) reconcilePersistentVolumeClaims(ctx context
 	}
 
 	return nil
+}
+
+// deletePersistentVolumeClaims deletes the PersistentVolumeClaims of the storage pool sources. Call it only after
+// LINSTOR removed the node, because then LINSTOR no longer uses the data on the claims.
+func (r *LinstorSatelliteReconciler) deletePersistentVolumeClaims(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) error {
+	for _, pvc := range r.persistentVolumeClaims(lsatellite) {
+		holder := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: persistentVolumeClaimHolderName(lsatellite, pvc.Name), Namespace: r.Namespace}}
+
+		err := errors.Join(client.IgnoreNotFound(r.Client.Delete(ctx, holder)), client.IgnoreNotFound(r.Client.Delete(ctx, pvc)))
+		if err != nil {
+			return fmt.Errorf("failed to delete PersistentVolumeClaim %q: %w", pvc.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// persistentVolumeClaimHolderName is the name of the DaemonSet that holds the device of the claim on the node.
+func persistentVolumeClaimHolderName(lsatellite *piraeusiov1.LinstorSatellite, claimName string) string {
+	return "linstor-satellite-pvc" + satelliteResourceNameSuffix(claimName, lsatellite.Spec.ResourceNameSuffixSeparator)
 }
 
 // kustomizePersistentVolumeClaimHolders renders one holder DaemonSet for each claim of the Satellite.
@@ -917,6 +937,11 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		return true, nil
 	}
 
+	// The claims of the storage pools hold their data. Release them only when no node can use the devices any more:
+	// a gone node does not, and neither does a node after evacuation. LINSTOR no longer uses the data in both cases.
+	nodeGone := node.Name == ""
+	releaseClaims := false
+
 	r.log.Info("Deleting Satellite", "Policy", lsatellite.Spec.DeletionPolicy)
 	switch lsatellite.Spec.DeletionPolicy {
 	case piraeusiov1.DeletionPolicyEvacuate:
@@ -924,6 +949,7 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		if err != nil {
 			if errors.Is(err, lapi.NotFoundError) {
 				// If the node is already remove, skip everything
+				releaseClaims = nodeGone
 				break
 			}
 
@@ -947,13 +973,25 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		if err != nil && !errors.Is(err, lapi.NotFoundError) {
 			return false, err
 		}
+
+		releaseClaims = true
 	case piraeusiov1.DeletionPolicyDelete:
 		err := lc.Nodes.Lost(ctx, lsatellite.Name)
 		if err != nil && !errors.Is(err, lapi.NotFoundError) {
 			return false, err
 		}
+
+		// The node may still use the devices, unless it is gone.
+		releaseClaims = nodeGone
 	case "", piraeusiov1.DeletionPolicyRetain:
 		r.log.Info("Nothing to do for deletion of satellite with 'Retain' deletion policy")
+	}
+
+	if releaseClaims {
+		err := r.deletePersistentVolumeClaims(ctx, lsatellite)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	controllerutil.RemoveFinalizer(lsatellite, vars.SatelliteFinalizer)
