@@ -177,6 +177,13 @@ func TestReconcileStoragePools(t *testing.T) {
 		Name:    "pool1",
 		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
 	}
+	lvmWithClaim := piraeusiov1.LinstorStoragePool{
+		Name:    "pool1",
+		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
+		Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+			{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk1"}},
+		}},
+	}
 
 	tests := []struct {
 		name                string
@@ -203,6 +210,21 @@ func TestReconcileStoragePools(t *testing.T) {
 		{
 			name:                "backend missing with missing source device is not created",
 			pool:                lvmWithSource,
+			exec:                backendAndDeviceExecutor("  vg0\n", nil, nil),
+			wantErr:             true,
+			wantRegistered:      false,
+			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with claim creates device pool from the copied device node",
+			pool:                lvmWithClaim,
+			exec:                backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/piraeus-pvc/disk1.node1"}),
+			wantRegistered:      true,
+			wantDevicePoolCalls: 1,
+		},
+		{
+			name:                "backend missing with claim device not copied yet is not created",
+			pool:                lvmWithClaim,
 			exec:                backendAndDeviceExecutor("  vg0\n", nil, nil),
 			wantErr:             true,
 			wantRegistered:      false,
