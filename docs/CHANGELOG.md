@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add the Helm chart values `tls.caBundle`, `tls.certificate` and `tls.key` to set a fixed webhook certificate, or
   only the CA of a Secret created outside the chart, so `helm template` and Argo CD render the same output every time.
+- Add `source.persistentVolumeClaims` to storage pools, to create LVM and ZFS storage pools on block volumes of
+  another storage provider, such as cloud provider disks.
+- Release storage pool PersistentVolumeClaims and holder DaemonSets after Satellite evacuation, or on `Delete` when
+  the Kubernetes Node is gone.
 
 ### Fixed
 

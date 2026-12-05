@@ -211,12 +211,25 @@ the matching key. Available types are:
 Optionally, you can configure LINSTOR to automatically create the backing pools. `source.hostDevices` takes a list
 of raw block devices, which LINSTOR will prepare as the chosen backing pool.
 
+Alternatively, `source.persistentVolumeClaims` takes a list of PersistentVolumeClaim templates to create storage pools
+from block volumes provided by another StorageClass. For each template, the Operator creates one PersistentVolumeClaim
+in the Operator namespace named `<template name><separator><node name>` (using
+[`resourceNameSuffixSeparator`](#specresourcenamesuffixseparator)) with `volumeMode: Block`, together with a holder
+DaemonSet named `linstor-satellite-pvc<separator><claim name>` that exposes the block device at
+`/dev/piraeus-pvc/<claim name>`. For zonal or node-local storage, use a StorageClass with
+`volumeBindingMode: WaitForFirstConsumer`.
+
+The Operator deletes storage pool PersistentVolumeClaims and holder DaemonSets only after Satellite removal under
+[`Evacuate`](#specdeletionpolicy), or under `Delete` when the Kubernetes Node no longer exists. With `Retain`, or
+when removing a pool from the configuration, delete them manually. See
+[Satellite Deletion Policies](../explanation/deletion-policies.md).
+
 Before registering a storage pool, the Operator probes the node to check whether the backing Volume Group or
 ZFS pool already exists:
 
-* If it exists, the storage pool is registered as-is. This also applies when `source.hostDevices` is set but the
+* If it exists, the storage pool is registered as-is. This also applies when a `source` is set but the
   devices have already been prepared, so the backing pool is not created a second time.
-* If it does not exist and `source.hostDevices` is set, the backing pool is created from those devices. The
+* If it does not exist and a `source` is set, the backing pool is created from those devices. The
   Operator first verifies that the configured devices exist on the node, reporting any that are missing instead
   of letting the creation fail with an unclear error.
 * If it does not exist and no `source` is configured, the storage pool is **not** registered. Instead, the
@@ -245,6 +258,8 @@ This example configures these LINSTOR Storage Pools on all satellites:
 * A ZFS Pool named `zfs1`. It will use ZPool `zfs1`, which needs to exist on the nodes already.
 * A ZFS Thin Pool named `zfs2`. It will use ZPool `zfs-thin2`, which will be created on demand from the raw device
   `/dev/sdd`.
+* A LVM Pool named `vg3-from-pvc`. It will use the VG `vg3`, which will be created on demand on every node from a
+  100GiB PersistentVolumeClaim named `vg3-disk.<node name>`, using the `cloud-block` StorageClass.
 
 ```yaml
 apiVersion: piraeus.io/v1
@@ -290,6 +305,20 @@ spec:
       source:
         hostDevices:
         - /dev/sdd
+    - name: vg3-from-pvc
+      lvmPool:
+        volumeGroup: vg3
+      source:
+        persistentVolumeClaims:
+          - metadata:
+              name: vg3-disk
+            spec:
+              storageClassName: cloud-block
+              accessModes:
+                - ReadWriteOnce
+              resources:
+                requests:
+                  storage: 100Gi
 ```
 
 ### `.spec.internalTLS`

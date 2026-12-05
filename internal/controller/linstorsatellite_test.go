@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -76,6 +77,10 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 			}).Should(BeEmpty())
 
 			err = k8sClient.DeleteAllOf(ctx, &corev1.Node{})
+			Expect(err).NotTo(HaveOccurred())
+
+			// Holders have no owner reference, so nothing removes them with the Satellite.
+			err = k8sClient.DeleteAllOf(ctx, &appsv1.DaemonSet{}, client.InNamespace(Namespace), client.MatchingLabels{"app.kubernetes.io/component": "linstor-satellite-pvc"})
 			Expect(err).NotTo(HaveOccurred())
 
 			linstorController.Server.Close()
@@ -197,6 +202,62 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite." + ExampleNodeName}, &ds)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(ds.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("HostPath.Path", "/var/lib/linstor-pools/pool1")))
+			}).Should(Succeed())
+		})
+
+		It("should create PersistentVolumeClaims and attach them as block devices", func(ctx context.Context) {
+			claimSpec := corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+			}
+			err := k8sClient.Patch(ctx, &piraeusiov1.LinstorSatellite{
+				TypeMeta:   TypeMeta,
+				ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName},
+				Spec: piraeusiov1.LinstorSatelliteSpec{
+					StoragePools: []piraeusiov1.LinstorStoragePool{{
+						Name:    "pool1",
+						LvmPool: &piraeusiov1.LinstorStoragePoolLvm{},
+						Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+							{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk1"}, Spec: claimSpec},
+							{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk2"}, Spec: claimSpec},
+						}},
+					}},
+				},
+			}, client.Apply, client.FieldOwner("test"), client.ForceOwnership)
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func(g Gomega) {
+				var ds appsv1.DaemonSet
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite." + ExampleNodeName}, &ds)
+				g.Expect(err).NotTo(HaveOccurred())
+				// The satellite must not hold the claims: its restarts would detach the devices.
+				g.Expect(ds.Spec.Template.Spec.Volumes).NotTo(ContainElement(HaveField("PersistentVolumeClaim", Not(BeNil()))))
+
+				for _, claimName := range []string{"disk1." + ExampleNodeName, "disk2." + ExampleNodeName} {
+					var pvc corev1.PersistentVolumeClaim
+					err := k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: claimName}, &pvc)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(pvc.Spec.VolumeMode).To(HaveValue(Equal(corev1.PersistentVolumeBlock)))
+					// No owner reference: garbage collection must never delete the storage pool data.
+					g.Expect(pvc.OwnerReferences).To(BeEmpty())
+
+					var holder appsv1.DaemonSet
+					err = k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite-pvc." + claimName}, &holder)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(holder.OwnerReferences).To(BeEmpty())
+					g.Expect(holder.Spec.UpdateStrategy.Type).To(Equal(appsv1.OnDeleteDaemonSetStrategyType))
+					g.Expect(holder.Spec.Template.Spec.Tolerations).To(ContainElement(HaveField("Operator", corev1.TolerationOpExists)))
+					g.Expect(holder.Spec.Template.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms).To(ContainElement(
+						HaveField("MatchFields", ContainElement(HaveField("Values", ConsistOf(ExampleNodeName))))))
+					g.Expect(holder.Spec.Template.Spec.Volumes).To(ContainElements(
+						HaveField("PersistentVolumeClaim.ClaimName", claimName),
+						HaveField("HostPath.Path", "/dev/piraeus-pvc"),
+					))
+					container := GetContainer(holder.Spec.Template.Spec.InitContainers, "copy-pvc-device")
+					g.Expect(container).NotTo(BeNil())
+					g.Expect(container.Image).To(ContainSubstring("quay.io/piraeusdatastore/piraeus-server:"))
+					g.Expect(container.VolumeDevices).To(ConsistOf(HaveField("DevicePath", "/pvc/"+claimName)))
+				}
 			}).Should(Succeed())
 		})
 
@@ -386,8 +447,41 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 					}).Should(Succeed())
 				})
 
+				// claimPool returns a storage pool with one claim, named after the test, so claims do not collide between tests.
+				claimPool := func(name string) []piraeusiov1.LinstorStoragePool {
+					return []piraeusiov1.LinstorStoragePool{{
+						Name:    "pool1",
+						LvmPool: &piraeusiov1.LinstorStoragePoolLvm{},
+						Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{{
+							Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: name},
+							Spec: corev1.PersistentVolumeClaimSpec{
+								AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+								Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
+							},
+						}}},
+					}}
+				}
+
+				getClaim := func(ctx context.Context, name string) (*corev1.PersistentVolumeClaim, error) {
+					var pvc corev1.PersistentVolumeClaim
+					err := k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: name + "." + ExampleNodeName}, &pvc)
+					return &pvc, err
+				}
+
 				It("should respect DeletionPolicy=Retain (Default policy)", func(ctx context.Context) {
-					err := k8sClient.Delete(ctx, &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName}})
+					err := k8sClient.Patch(ctx, &piraeusiov1.LinstorSatellite{
+						TypeMeta:   TypeMeta,
+						ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName, Finalizers: []string{"piraeus.io/test"}},
+						Spec:       piraeusiov1.LinstorSatelliteSpec{StoragePools: claimPool("retained")},
+					}, client.Apply, client.FieldOwner("test"), client.ForceOwnership)
+					Expect(err).NotTo(HaveOccurred())
+
+					Eventually(func() error {
+						_, err := getClaim(ctx, "retained")
+						return err
+					}).Should(Succeed())
+
+					err = k8sClient.Delete(ctx, &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName}})
 					Expect(err).NotTo(HaveOccurred())
 
 					Eventually(func() *metav1.Condition {
@@ -400,6 +494,16 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 
 					_, err = linstorClient.Resources.Get(ctx, "resource1", ExampleNodeName)
 					Expect(err).NotTo(HaveOccurred())
+
+					GinkgoWriter.Println("checking that the claim is kept, as LINSTOR still uses its data")
+					pvc, err := getClaim(ctx, "retained")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(pvc.DeletionTimestamp).To(BeNil())
+
+					var holder appsv1.DaemonSet
+					err = k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite-pvc.retained." + ExampleNodeName}, &holder)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(holder.DeletionTimestamp).To(BeNil())
 				})
 
 				It("should respect DeletionPolicy=Evacuate", func(ctx context.Context) {
@@ -408,9 +512,17 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 						ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName, Finalizers: []string{"piraeus.io/test"}},
 						Spec: piraeusiov1.LinstorSatelliteSpec{
 							DeletionPolicy: piraeusiov1.DeletionPolicyEvacuate,
+							StoragePools:   claimPool("evacuated"),
 						},
 					}, client.Apply, client.FieldOwner("test"), client.ForceOwnership)
 					Expect(err).NotTo(HaveOccurred())
+
+					Eventually(func(g Gomega) {
+						_, err := getClaim(ctx, "evacuated")
+						g.Expect(err).NotTo(HaveOccurred())
+						err = k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite-pvc.evacuated." + ExampleNodeName}, &appsv1.DaemonSet{})
+						g.Expect(err).NotTo(HaveOccurred())
+					}).Should(Succeed())
 
 					err = k8sClient.Delete(ctx, &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName}})
 					Expect(err).NotTo(HaveOccurred())
@@ -443,6 +555,21 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 					Eventually(func() *metav1.Condition {
 						return GetSatelliteCondition(ctx, k8sClient, ExampleNodeName, "SatelliteDeleted")
 					}).Should(HaveField("Status", metav1.ConditionTrue))
+
+					GinkgoWriter.Println("checking that the claim and holder are deleted after evacuation")
+					Eventually(func(g Gomega) {
+						pvc, err := getClaim(ctx, "evacuated")
+						if errors.IsNotFound(err) {
+							return
+						}
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(pvc.DeletionTimestamp).NotTo(BeNil())
+					}).Should(Succeed())
+
+					Eventually(func() bool {
+						err := k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite-pvc.evacuated." + ExampleNodeName}, &appsv1.DaemonSet{})
+						return errors.IsNotFound(err)
+					}).Should(BeTrue())
 				})
 
 				It("should respect DeletionPolicy=Delete", func(ctx context.Context) {
@@ -451,9 +578,15 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 						ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName, Finalizers: []string{"piraeus.io/test"}},
 						Spec: piraeusiov1.LinstorSatelliteSpec{
 							DeletionPolicy: piraeusiov1.DeletionPolicyDelete,
+							StoragePools:   claimPool("live"),
 						},
 					}, client.Apply, client.FieldOwner("test"), client.ForceOwnership)
 					Expect(err).NotTo(HaveOccurred())
+
+					Eventually(func() error {
+						_, err := getClaim(ctx, "live")
+						return err
+					}).Should(Succeed())
 
 					err = k8sClient.Delete(ctx, &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName}})
 					Expect(err).NotTo(HaveOccurred())
@@ -484,6 +617,65 @@ var _ = Describe("LinstorSatelliteReconciler", func() {
 						_, err := linstorClient.Nodes.Get(ctx, ExampleNodeName)
 						return err
 					}).Should(Equal(lapi.NotFoundError))
+
+					Eventually(func() *metav1.Condition {
+						return GetSatelliteCondition(ctx, k8sClient, ExampleNodeName, "SatelliteDeleted")
+					}).Should(HaveField("Status", metav1.ConditionTrue))
+
+					GinkgoWriter.Println("checking that the claim is kept, as the node still exists and may use it")
+					pvc, err := getClaim(ctx, "live")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(pvc.DeletionTimestamp).To(BeNil())
+
+					var holder appsv1.DaemonSet
+					err = k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite-pvc.live." + ExampleNodeName}, &holder)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(holder.DeletionTimestamp).To(BeNil())
+				})
+
+				It("should release claims with DeletionPolicy=Delete when the node is gone", func(ctx context.Context) {
+					err := k8sClient.Patch(ctx, &piraeusiov1.LinstorSatellite{
+						TypeMeta:   TypeMeta,
+						ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName, Finalizers: []string{"piraeus.io/test"}},
+						Spec: piraeusiov1.LinstorSatelliteSpec{
+							DeletionPolicy: piraeusiov1.DeletionPolicyDelete,
+							StoragePools:   claimPool("released"),
+						},
+					}, client.Apply, client.FieldOwner("test"), client.ForceOwnership)
+					Expect(err).NotTo(HaveOccurred())
+
+					Eventually(func() error {
+						_, err := getClaim(ctx, "released")
+						return err
+					}).Should(Succeed())
+
+					err = k8sClient.Delete(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName}})
+					Expect(err).NotTo(HaveOccurred())
+
+					err = k8sClient.Delete(ctx, &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: ExampleNodeName}})
+					Expect(err).NotTo(HaveOccurred())
+
+					linstorController.SetConnectionStatus(ExampleNodeName, "OFFLINE")
+
+					Eventually(func() error {
+						_, err := linstorClient.Nodes.Get(ctx, ExampleNodeName)
+						return err
+					}).Should(Equal(lapi.NotFoundError))
+
+					GinkgoWriter.Println("checking that the claim is deleted, as neither LINSTOR nor a node uses its data")
+					Eventually(func(g Gomega) {
+						pvc, err := getClaim(ctx, "released")
+						if errors.IsNotFound(err) {
+							return
+						}
+						g.Expect(err).NotTo(HaveOccurred())
+						g.Expect(pvc.DeletionTimestamp).NotTo(BeNil())
+					}).Should(Succeed())
+
+					Eventually(func() bool {
+						err := k8sClient.Get(ctx, types.NamespacedName{Namespace: Namespace, Name: "linstor-satellite-pvc.released." + ExampleNodeName}, &appsv1.DaemonSet{})
+						return errors.IsNotFound(err)
+					}).Should(BeTrue())
 				})
 			})
 		})

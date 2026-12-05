@@ -354,6 +354,22 @@ func SatelliteHostPathVolumeEnvPatch(hostPaths []string) ([]kusttypes.Patch, err
 	)
 }
 
+// SatellitePersistentVolumeClaimDevicePatch configures the holder DaemonSet of the PersistentVolumeClaim: it runs on
+// the node, attaches the claim as raw block device and copies the device node to the host directory pvcDeviceDir.
+func SatellitePersistentVolumeClaimDevicePatch(nodeName, claimName string) ([]kusttypes.Patch, error) {
+	return render(
+		satellite.Resources,
+		"patches/pvc-device.yaml",
+		map[string]any{
+			"NODE_NAME":  nodeName,
+			"CLAIM_NAME": claimName,
+			// The copy script in the patch copies all devices from /pvc.
+			"DEVICE_PATH": "/pvc/" + claimName,
+			"DEVICE_DIR":  pvcDeviceDir,
+		},
+	)
+}
+
 func TolerationsPatch(kind, name string, tolerations []corev1.Toleration) ([]kusttypes.Patch, error) {
 	patches, err := render(
 		cluster.Resources,

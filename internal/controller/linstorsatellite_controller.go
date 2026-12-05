@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -34,10 +36,12 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -88,6 +92,7 @@ type LinstorSatelliteReconciler struct {
 //+kubebuilder:rbac:groups="",resources=pods;configmaps,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete,namespace=system
 //+kubebuilder:rbac:groups="",resources=pods/exec,verbs=create;get
+//+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete,namespace=system
 //+kubebuilder:rbac:groups="apps",resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;update;patch;delete
@@ -175,7 +180,7 @@ func (r *LinstorSatelliteReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 func (r *LinstorSatelliteReconciler) reconcileAppliedResource(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite, node *corev1.Node) error {
-	resMap, err := r.kustomizeNodeResources(ctx, lsatellite, node)
+	resMap, holders, err := r.kustomizeNodeResources(ctx, lsatellite, node)
 	if err != nil {
 		return err
 	}
@@ -185,22 +190,22 @@ func (r *LinstorSatelliteReconciler) reconcileAppliedResource(ctx context.Contex
 		resMap = resmap.New()
 	}
 
-	for _, res := range resMap.Resources() {
-		raw, err := res.Map()
+	if lsatellite.GetDeletionTimestamp() == nil {
+		err = r.reconcilePersistentVolumeClaims(ctx, lsatellite)
 		if err != nil {
 			return err
 		}
 
-		u := &unstructured.Unstructured{Object: raw}
-		err = controllerutil.SetControllerReference(lsatellite, u, r.Scheme)
+		// No controller reference: garbage collection must not detach the devices when the Satellite is deleted.
+		err = r.applyResources(ctx, holders, nil)
 		if err != nil {
 			return err
 		}
+	}
 
-		err = r.Client.Patch(ctx, u, client.Apply, client.ForceOwnership, client.FieldOwner(vars.FieldOwner))
-		if err != nil {
-			return err
-		}
+	err = r.applyResources(ctx, resMap, lsatellite)
+	if err != nil {
+		return err
 	}
 
 	err = utils.PruneResources(ctx, r.Client, lsatellite, r.Namespace, resMap,
@@ -217,12 +222,12 @@ func (r *LinstorSatelliteReconciler) reconcileAppliedResource(ctx context.Contex
 	return nil
 }
 
-func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite, node *corev1.Node) (resmap.ResMap, error) {
+func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite, node *corev1.Node) (resmap.ResMap, resmap.ResMap, error) {
 	resourceDirs := []string{"satellite"}
 
 	patches, err := SatelliteCommonNodePatch(lsatellite.Name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if lsatellite.Spec.InternalTLS != nil {
@@ -233,7 +238,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 
 		p, err := SatelliteLinstorInternalTLSPatch(secretName, lsatellite.Spec.InternalTLS.CAReference)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		patches = append(patches, p...)
@@ -243,7 +248,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 
 			p, err := SatelliteLinstorInternalTLSCertManagerPatch(secretName, lsatellite.Spec.InternalTLS.CertManager)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			patches = append(patches, p...)
@@ -252,7 +257,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 		if lsatellite.Spec.InternalTLS.TLSHandshakeDaemon {
 			p, err := SatelliteLinstorHandshakeDaemonPatch()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 
 			patches = append(patches, p...)
@@ -278,7 +283,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 
 		p, err := SatelliteHostPathVolumePatch(volName, path)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		patches = append(patches, p...)
@@ -287,7 +292,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 	if len(bindMountPaths) > 0 {
 		p, err := SatelliteHostPathVolumeEnvPatch(bindMountPaths)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		patches = append(patches, p...)
@@ -296,7 +301,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 	if externalLocking {
 		p, err := SatelliteLvmlockdPatch()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		patches = append(patches, p...)
@@ -304,7 +309,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 
 	cfg, err := imageversions.FromConfigMap(ctx, r.Client, types.NamespacedName{Name: r.ImageConfigMapName, Namespace: r.Namespace})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	if lsatellite.Spec.ClusterRef.ExternalController != nil {
@@ -316,12 +321,12 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 			r.LinstorClientOpts...,
 		)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		err = imageversions.SetFromExternalCluster(ctx, lc.Client, cfg)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -331,7 +336,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 		// Module is precompiled, so we can skip bind-mounting and add the LB_HOW variable
 		p, err := SatellitePrecompiledModulePatch()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		patches = append(patches, p...)
@@ -339,7 +344,7 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 
 	userPatches, err := barepodpatch.ConvertBarePodPatch(lsatellite.Spec.Patches...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	k := &kusttypes.Kustomization{
@@ -352,7 +357,17 @@ func (r *LinstorSatelliteReconciler) kustomizeNodeResources(ctx context.Context,
 		Patches:      append(patches, utils.MakeKustPatches(userPatches...)...),
 	}
 
-	return r.Kustomizer.Kustomize(k)
+	resMap, err := r.Kustomizer.Kustomize(k)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	holders, err := r.kustomizePersistentVolumeClaimHolders(lsatellite, imgs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return resMap, holders, nil
 }
 
 func satelliteResourceNameSuffix(name, separator string) string {
@@ -361,6 +376,163 @@ func satelliteResourceNameSuffix(name, separator string) string {
 	}
 
 	return fmt.Sprintf("%s%s", separator, name)
+}
+
+// pvcDeviceDir is the host directory that holds the device nodes of the PersistentVolumeClaims of storage pools.
+// It is in /dev, so LVM and ZFS find the devices when they scan for them.
+const pvcDeviceDir = "/dev/piraeus-pvc"
+
+func persistentVolumeClaimName(lsatellite *piraeusiov1.LinstorSatellite, template *piraeusiov1.LinstorStoragePoolPersistentVolumeClaim) string {
+	return template.Metadata.Name + satelliteResourceNameSuffix(lsatellite.Name, lsatellite.Spec.ResourceNameSuffixSeparator)
+}
+
+// storagePoolSourceDevices returns the paths of the devices that the storage pool is created from on the Satellite.
+func storagePoolSourceDevices(lsatellite *piraeusiov1.LinstorSatellite, pool *piraeusiov1.LinstorStoragePool) []string {
+	if pool.Source == nil {
+		return nil
+	}
+
+	devices := slices.Clone(pool.Source.HostDevices)
+	for i := range pool.Source.PersistentVolumeClaims {
+		devices = append(devices, pvcDeviceDir+"/"+persistentVolumeClaimName(lsatellite, &pool.Source.PersistentVolumeClaims[i]))
+	}
+
+	return devices
+}
+
+// persistentVolumeClaims returns the PersistentVolumeClaims of the storage pool sources of the Satellite.
+func (r *LinstorSatelliteReconciler) persistentVolumeClaims(lsatellite *piraeusiov1.LinstorSatellite) []*corev1.PersistentVolumeClaim {
+	var result []*corev1.PersistentVolumeClaim
+
+	for i := range lsatellite.Spec.StoragePools {
+		source := lsatellite.Spec.StoragePools[i].Source
+		if source == nil {
+			continue
+		}
+
+		for j := range source.PersistentVolumeClaims {
+			template := &source.PersistentVolumeClaims[j]
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      persistentVolumeClaimName(lsatellite, template),
+					Namespace: r.Namespace,
+					Labels: map[string]string{
+						"app.kubernetes.io/name":     vars.ProjectName,
+						"app.kubernetes.io/instance": lsatellite.Spec.ClusterRef.Name,
+					},
+				},
+				Spec: *template.Spec.DeepCopy(),
+			}
+			pvc.Spec.VolumeMode = ptr.To(corev1.PersistentVolumeBlock)
+			result = append(result, pvc)
+		}
+	}
+
+	return result
+}
+
+// reconcilePersistentVolumeClaims creates the PersistentVolumeClaims of the storage pool sources. It never updates
+// them, and only deletePersistentVolumeClaims deletes them: they hold the storage pool data.
+func (r *LinstorSatelliteReconciler) reconcilePersistentVolumeClaims(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) error {
+	for _, pvc := range r.persistentVolumeClaims(lsatellite) {
+		err := r.Client.Create(ctx, pvc)
+		if client.IgnoreAlreadyExists(err) != nil {
+			return fmt.Errorf("failed to create PersistentVolumeClaim %q: %w", pvc.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// deletePersistentVolumeClaims deletes the PersistentVolumeClaims of the storage pool sources. Call it only after
+// LINSTOR removed the node, because then LINSTOR no longer uses the data on the claims.
+func (r *LinstorSatelliteReconciler) deletePersistentVolumeClaims(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite) error {
+	for _, pvc := range r.persistentVolumeClaims(lsatellite) {
+		holder := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: persistentVolumeClaimHolderName(lsatellite, pvc.Name), Namespace: r.Namespace}}
+
+		err := errors.Join(client.IgnoreNotFound(r.Client.Delete(ctx, holder)), client.IgnoreNotFound(r.Client.Delete(ctx, pvc)))
+		if err != nil {
+			return fmt.Errorf("failed to delete PersistentVolumeClaim %q: %w", pvc.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// persistentVolumeClaimHolderName is the name of the DaemonSet that holds the device of the claim on the node.
+func persistentVolumeClaimHolderName(lsatellite *piraeusiov1.LinstorSatellite, claimName string) string {
+	return "linstor-satellite-pvc" + satelliteResourceNameSuffix(claimName, lsatellite.Spec.ResourceNameSuffixSeparator)
+}
+
+// kustomizePersistentVolumeClaimHolders renders one holder DaemonSet for each claim of the Satellite.
+func (r *LinstorSatelliteReconciler) kustomizePersistentVolumeClaimHolders(lsatellite *piraeusiov1.LinstorSatellite, imgs []kusttypes.Image) (resmap.ResMap, error) {
+	holders := resmap.New()
+
+	for _, pvc := range r.persistentVolumeClaims(lsatellite) {
+		patches, err := SatellitePersistentVolumeClaimDevicePatch(lsatellite.Name, pvc.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		// A DaemonSet selector cannot change, so it must not depend on the Satellite, which can be created again.
+		// The claim name can be longer than a label value, so use a hash of it.
+		claimHash := sha256.Sum256([]byte(pvc.Name))
+
+		holder, err := r.Kustomizer.Kustomize(&kusttypes.Kustomization{
+			Namespace: r.Namespace,
+			Labels: []kusttypes.Label{
+				{
+					Pairs:            map[string]string{"app.kubernetes.io/name": vars.ProjectName, "app.kubernetes.io/instance": lsatellite.Spec.ClusterRef.Name},
+					IncludeTemplates: true,
+				},
+				{
+					Pairs:            map[string]string{vars.PersistentVolumeClaimHolderLabel: hex.EncodeToString(claimHash[:8])},
+					IncludeSelectors: true,
+					IncludeTemplates: true,
+				},
+				{Pairs: vars.ExtraLabels},
+			},
+			Resources:  []string{"pvc"},
+			Images:     imgs,
+			NameSuffix: satelliteResourceNameSuffix(pvc.Name, lsatellite.Spec.ResourceNameSuffixSeparator),
+			Patches:    patches,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		err = holders.AppendAll(holder)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return holders, nil
+}
+
+// applyResources applies the resources. With a controller, the resources get a controller reference to it.
+func (r *LinstorSatelliteReconciler) applyResources(ctx context.Context, resMap resmap.ResMap, controller client.Object) error {
+	for _, res := range resMap.Resources() {
+		raw, err := res.Map()
+		if err != nil {
+			return err
+		}
+
+		u := &unstructured.Unstructured{Object: raw}
+		if controller != nil {
+			err = controllerutil.SetControllerReference(controller, u, r.Scheme)
+			if err != nil {
+				return err
+			}
+		}
+
+		err = r.Client.Patch(ctx, u, client.Apply, client.ForceOwnership, client.FieldOwner(vars.FieldOwner))
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (r *LinstorSatelliteReconciler) reconcileLinstorSatelliteState(ctx context.Context, lsatellite *piraeusiov1.LinstorSatellite, node *corev1.Node, conds conditions.Conditions, status *piraeusiov1.LinstorSatelliteStatus) error {
@@ -601,7 +773,8 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 				continue
 			}
 
-			hasSource := pool.Source != nil && len(pool.Source.HostDevices) > 0
+			sourceDevices := storagePoolSourceDevices(lsatellite, pool)
+			hasSource := len(sourceDevices) > 0
 
 			switch {
 			case backendExists:
@@ -624,7 +797,7 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 			case hasSource:
 				// The backend does not exist yet but source devices are configured: create the backend from them.
 				// Make sure the configured devices exist first, so a missing device is reported clearly.
-				missing, err := missingSourceDevices(ctx, r.PodExecutor, r.Namespace, pod.Name, pool.Source.HostDevices)
+				missing, err := missingSourceDevices(ctx, r.PodExecutor, r.Namespace, pod.Name, sourceDevices)
 				if err != nil {
 					errs = append(errs, fmt.Errorf("failed to check source devices for storage pool %q: %w", pool.Name, err))
 					continue
@@ -638,7 +811,7 @@ func (r *LinstorSatelliteReconciler) reconcileStoragePools(ctx context.Context, 
 				err = lc.Nodes.CreateDevicePool(ctx, lsatellite.Name, lapi.PhysicalStorageCreate{
 					ProviderKind:         pool.ProviderKind(),
 					PoolName:             pool.PoolName(),
-					DevicePaths:          pool.Source.HostDevices,
+					DevicePaths:          sourceDevices,
 					PvCreateArguments:    pool.PvCreateArguments(),
 					VgCreateArguments:    pool.VgCreateArguments(),
 					LvCreateArguments:    pool.LvCreateArguments(),
@@ -764,6 +937,11 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		return true, nil
 	}
 
+	// The claims of the storage pools hold their data. Release them only when no node can use the devices any more:
+	// a gone node does not, and neither does a node after evacuation. LINSTOR no longer uses the data in both cases.
+	nodeGone := node.Name == ""
+	releaseClaims := false
+
 	r.log.Info("Deleting Satellite", "Policy", lsatellite.Spec.DeletionPolicy)
 	switch lsatellite.Spec.DeletionPolicy {
 	case piraeusiov1.DeletionPolicyEvacuate:
@@ -771,6 +949,7 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		if err != nil {
 			if errors.Is(err, lapi.NotFoundError) {
 				// If the node is already remove, skip everything
+				releaseClaims = nodeGone
 				break
 			}
 
@@ -794,13 +973,25 @@ func (r *LinstorSatelliteReconciler) deleteSatellite(ctx context.Context, lsatel
 		if err != nil && !errors.Is(err, lapi.NotFoundError) {
 			return false, err
 		}
+
+		releaseClaims = true
 	case piraeusiov1.DeletionPolicyDelete:
 		err := lc.Nodes.Lost(ctx, lsatellite.Name)
 		if err != nil && !errors.Is(err, lapi.NotFoundError) {
 			return false, err
 		}
+
+		// The node may still use the devices, unless it is gone.
+		releaseClaims = nodeGone
 	case "", piraeusiov1.DeletionPolicyRetain:
 		r.log.Info("Nothing to do for deletion of satellite with 'Retain' deletion policy")
+	}
+
+	if releaseClaims {
+		err := r.deletePersistentVolumeClaims(ctx, lsatellite)
+		if err != nil {
+			return false, err
+		}
 	}
 
 	controllerutil.RemoveFinalizer(lsatellite, vars.SatelliteFinalizer)
