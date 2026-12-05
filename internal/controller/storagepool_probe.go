@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	utilexec "k8s.io/client-go/util/exec"
@@ -80,4 +81,16 @@ func missingSourceDevices(ctx context.Context, exec podexec.Executor, namespace,
 	}
 
 	return missing, nil
+}
+
+// deviceSize returns the size in bytes of the block device, as the node sees it.
+func deviceSize(ctx context.Context, exec podexec.Executor, namespace, podName, device string) (int64, error) {
+	command := []string{"blockdev", "--getsize64", device}
+
+	stdout, stderr, err := exec.Exec(ctx, namespace, podName, vars.SatelliteContainerName, command)
+	if err != nil {
+		return 0, fmt.Errorf("device size probe %v failed (stderr: %q): %w", command, strings.TrimSpace(stderr), err)
+	}
+
+	return strconv.ParseInt(strings.TrimSpace(stdout), 10, 64)
 }

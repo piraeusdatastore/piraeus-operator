@@ -11,12 +11,16 @@ import (
 	lapi "github.com/LINBIT/golinstor/client"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilexec "k8s.io/client-go/util/exec"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	piraeusiov1 "github.com/piraeusdatastore/piraeus-operator/v2/api/v1"
 	"github.com/piraeusdatastore/piraeus-operator/v2/pkg/fakelinstor"
 	"github.com/piraeusdatastore/piraeus-operator/v2/pkg/linstorhelper"
+	"github.com/piraeusdatastore/piraeus-operator/v2/pkg/vars"
 )
 
 type fakeExecutor struct {
@@ -177,6 +181,13 @@ func TestReconcileStoragePools(t *testing.T) {
 		Name:    "pool1",
 		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
 	}
+	lvmWithClaim := piraeusiov1.LinstorStoragePool{
+		Name:    "pool1",
+		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
+		Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+			{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk1"}},
+		}},
+	}
 
 	tests := []struct {
 		name                string
@@ -203,6 +214,21 @@ func TestReconcileStoragePools(t *testing.T) {
 		{
 			name:                "backend missing with missing source device is not created",
 			pool:                lvmWithSource,
+			exec:                backendAndDeviceExecutor("  vg0\n", nil, nil),
+			wantErr:             true,
+			wantRegistered:      false,
+			wantDevicePoolCalls: 0,
+		},
+		{
+			name:                "backend missing with claim creates device pool from the copied device node",
+			pool:                lvmWithClaim,
+			exec:                backendAndDeviceExecutor("  vg0\n", nil, []string{"/dev/piraeus-pvc/disk1.node1"}),
+			wantRegistered:      true,
+			wantDevicePoolCalls: 1,
+		},
+		{
+			name:                "backend missing with claim device not copied yet is not created",
+			pool:                lvmWithClaim,
 			exec:                backendAndDeviceExecutor("  vg0\n", nil, nil),
 			wantErr:             true,
 			wantRegistered:      false,
@@ -265,6 +291,7 @@ func TestReconcileStoragePools(t *testing.T) {
 			}
 
 			r := &LinstorSatelliteReconciler{
+				Client:      crfake.NewClientBuilder().Build(),
 				Namespace:   "ns",
 				log:         logr.Discard(),
 				PodExecutor: &fakeExecutor{fn: tt.exec},
@@ -313,6 +340,7 @@ func TestReconcileStoragePoolsSharedSpace(t *testing.T) {
 	}
 
 	r := &LinstorSatelliteReconciler{
+		Client:      crfake.NewClientBuilder().Build(),
 		Namespace:   "ns",
 		log:         logr.Discard(),
 		PodExecutor: &fakeExecutor{fn: constExecutor("  vg1\n", nil)},
@@ -351,5 +379,86 @@ func TestReconcileStoragePoolsSharedSpace(t *testing.T) {
 	}
 	if !registered.ExternalLocking {
 		t.Errorf("external locking not set on registered storage pool")
+	}
+}
+
+func TestGrowStoragePool(t *testing.T) {
+	t.Parallel()
+
+	pool := piraeusiov1.LinstorStoragePool{
+		Name:    "pool1",
+		LvmPool: &piraeusiov1.LinstorStoragePoolLvm{VolumeGroup: "vg1"},
+		Source: &piraeusiov1.LinstorStoragePoolSource{PersistentVolumeClaims: []piraeusiov1.LinstorStoragePoolPersistentVolumeClaim{
+			{Metadata: piraeusiov1.LinstorStoragePoolPersistentVolumeClaimMetadata{Name: "disk1"}},
+		}},
+	}
+	lsatellite := &piraeusiov1.LinstorSatellite{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "ns"}}
+
+	tests := []struct {
+		name           string
+		annotation     string
+		deviceSize     string
+		wantGrow       bool
+		wantGrown      bool
+		wantAnnotation string
+	}{
+		{name: "expanded claim grows the pool", annotation: "1Gi", deviceSize: "2147483648", wantGrow: true, wantGrown: true, wantAnnotation: "2Gi"},
+		{name: "new pool records its capacity", deviceSize: "2147483648", wantGrow: true, wantAnnotation: "2Gi"},
+		{name: "device not expanded on the node yet", annotation: "1Gi", deviceSize: "1073741824", wantAnnotation: "1Gi"},
+		{name: "pool already covers the claim", annotation: "2Gi", deviceSize: "2147483648", wantAnnotation: "2Gi"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			pvc := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "disk1.node1", Namespace: "ns"},
+				Status:     corev1.PersistentVolumeClaimStatus{Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("2Gi")}},
+			}
+			if tt.annotation != "" {
+				pvc.Annotations = map[string]string{vars.StoragePoolCapacityAnnotation: tt.annotation}
+			}
+
+			cl := crfake.NewClientBuilder().WithObjects(pvc).Build()
+
+			var commands [][]string
+			exec := &fakeExecutor{fn: func(command []string) (string, string, error) {
+				commands = append(commands, command)
+				if command[0] == "blockdev" {
+					return tt.deviceSize + "\n", "", nil
+				}
+				return "", "", nil
+			}}
+
+			r := &LinstorSatelliteReconciler{Client: cl, Namespace: "ns", log: logr.Discard(), PodExecutor: exec}
+
+			grown, err := r.growStoragePool(context.Background(), lsatellite, &pool, pod)
+			if err != nil {
+				t.Fatalf("growStoragePool() err = %v", err)
+			}
+
+			if grown != tt.wantGrown {
+				t.Errorf("growStoragePool() grown = %v, want %v", grown, tt.wantGrown)
+			}
+
+			grew := slices.ContainsFunc(commands, func(command []string) bool {
+				return command[0] == "pvresize" && command[len(command)-1] == "/dev/piraeus-pvc/disk1.node1"
+			})
+			if grew != tt.wantGrow {
+				t.Errorf("pvresize ran = %v, want %v (commands: %v)", grew, tt.wantGrow, commands)
+			}
+
+			var got corev1.PersistentVolumeClaim
+			err = cl.Get(context.Background(), client.ObjectKeyFromObject(pvc), &got)
+			if err != nil {
+				t.Fatalf("failed to get claim: %v", err)
+			}
+
+			if got.Annotations[vars.StoragePoolCapacityAnnotation] != tt.wantAnnotation {
+				t.Errorf("annotation = %q, want %q", got.Annotations[vars.StoragePoolCapacityAnnotation], tt.wantAnnotation)
+			}
+		})
 	}
 }
