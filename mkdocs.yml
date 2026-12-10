@@ -63,6 +63,7 @@ nav:
     - Piraeus Components: explanation/components.md
     - Image Configuration: explanation/image-configuration.md
     - Satellite Deletion Policies: explanation/deletion-policies.md
+    - Storage Pools on PersistentVolumeClaims: explanation/pvc-storage-pools.md
   - Reference:
     - Reference: reference/README.md
     - LinstorCluster: reference/linstorcluster.md
