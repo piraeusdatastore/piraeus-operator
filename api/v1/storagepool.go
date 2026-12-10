@@ -10,7 +10,9 @@ import (
 
 	lclient "github.com/LINBIT/golinstor/client"
 	"golang.org/x/exp/slices"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
@@ -258,6 +260,25 @@ type LinstorStoragePoolSource struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:MinItems:=1
 	HostDevices []string `json:"hostDevices,omitempty"`
+
+	// PersistentVolumeClaims is a list of templates for PersistentVolumeClaims used to configure the given pool.
+	// For every template, the Operator creates one PersistentVolumeClaim per Satellite and attaches it as a raw
+	// block device.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MinItems:=1
+	PersistentVolumeClaims []LinstorStoragePoolPersistentVolumeClaim `json:"persistentVolumeClaims,omitempty"`
+}
+
+type LinstorStoragePoolPersistentVolumeClaim struct {
+	Metadata LinstorStoragePoolPersistentVolumeClaimMetadata `json:"metadata"`
+
+	// Spec of the PersistentVolumeClaim. The volume mode is always "Block".
+	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
+}
+
+type LinstorStoragePoolPersistentVolumeClaimMetadata struct {
+	// Name of the template. The PersistentVolumeClaim of a Satellite uses the name with the Satellite name as suffix.
+	Name string `json:"name"`
 }
 
 func (l *LinstorStoragePoolFile) DirectoryOrDefault(name string) string {
@@ -308,6 +329,33 @@ func (s *LinstorStoragePoolSource) Validate(oldSP *LinstorStoragePool, knownDevi
 
 	var result field.ErrorList
 
+	if s.HostDevices != nil && s.PersistentVolumeClaims != nil {
+		result = append(result, field.Forbidden(
+			fieldPrefix,
+			"Must specify exactly 1 type of storage pool source",
+		))
+	}
+
+	for j := range s.PersistentVolumeClaims {
+		pvcPrefix := fieldPrefix.Child("persistentVolumeClaims", strconv.Itoa(j))
+		name := s.PersistentVolumeClaims[j].Metadata.Name
+
+		for _, msg := range validation.IsDNS1123Label(name) {
+			result = append(result, field.Invalid(pvcPrefix.Child("metadata", "name"), name, msg))
+		}
+
+		// Template names share the set with device paths: a valid name never starts with "/", so they cannot collide.
+		if knownDevices.Has(name) {
+			result = append(result, field.Duplicate(pvcPrefix.Child("metadata", "name"), name))
+		}
+
+		knownDevices.Insert(name)
+
+		if mode := s.PersistentVolumeClaims[j].Spec.VolumeMode; mode != nil && *mode != corev1.PersistentVolumeBlock {
+			result = append(result, field.NotSupported(pvcPrefix.Child("spec", "volumeMode"), *mode, []corev1.PersistentVolumeMode{corev1.PersistentVolumeBlock}))
+		}
+	}
+
 	if s.HostDevices != nil {
 		for j, src := range s.HostDevices {
 			if !strings.HasPrefix(src, "/dev/") {
@@ -335,7 +383,7 @@ func (s *LinstorStoragePoolSource) Validate(oldSP *LinstorStoragePool, knownDevi
 
 			knownDevices.Insert(src)
 		}
-	} else {
+	} else if s.PersistentVolumeClaims == nil {
 		result = append(result, field.Required(
 			fieldPrefix,
 			"Must specify exactly 1 type of storage pool source",

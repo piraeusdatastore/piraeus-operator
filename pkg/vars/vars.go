@@ -21,6 +21,8 @@ const (
 	AppliedConfigurationAnnotation = Domain + "/applied-configurations"
 	SatelliteNodeLabel             = Domain + "/linstor-satellite"
 	SatelliteFinalizer             = Domain + "/satellite-protection"
+	// PersistentVolumeClaimHolderLabel selects the Pod that holds a PersistentVolumeClaim of a storage pool.
+	PersistentVolumeClaimHolderLabel = Domain + "/linstor-satellite-pvc"
 	// SatelliteContainerName is the name of the container running the LINSTOR satellite in the satellite Pod. It is
 	// used to exec backend storage probes (vgs/lvs/zfs) against the same host view the satellite itself uses.
 	SatelliteContainerName            = "linstor-satellite"
