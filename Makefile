@@ -182,9 +182,9 @@ YQ ?= $(LOCALBIN)/yq
 GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint
 
 ## Tool Versions
-KUSTOMIZE_VERSION ?= v5.6.0
-CONTROLLER_TOOLS_VERSION ?= v0.18.0
-YQ_VERSION ?= v4.45.4
+KUSTOMIZE_VERSION ?= v5.8.3
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
+YQ_VERSION ?= v4.54.3
 # Shared with the golangci-lint GitHub action, so local and CI runs use the same version.
 # Pick a release built with the Go version from go.mod, or its gofumpt disagrees with go fmt.
 GOLANGCI_LINT_VERSION ?= $(strip $(file <.golangci-lint-version))
