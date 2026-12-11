@@ -80,7 +80,12 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 	}
 
 	own := func(ctx context.Context, r *LinstorSatelliteReconciler, sat *piraeusiov1.LinstorSatellite) {
-		r.ownInternalTLSSecret(ctx, sat)
+		cert, err := r.internalTLSCertificate(ctx, sat)
+		require.NoError(t, err)
+
+		if cert != nil {
+			require.NoError(t, r.addInternalTLSSecretOwner(ctx, sat, cert))
+		}
 	}
 	deleteCert := func(ctx context.Context, r *LinstorSatelliteReconciler, sat *piraeusiov1.LinstorSatellite) {
 		r.deleteInternalTLSCertificate(ctx, sat)
@@ -91,6 +96,7 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 		spec         piraeusiov1.LinstorSatelliteSpec
 		cert         *certmanagerv1.Certificate
 		secret       *corev1.Secret
+		secretName   string
 		call         func(context.Context, *LinstorSatelliteReconciler, *piraeusiov1.LinstorSatellite)
 		expectedRefs []metav1.OwnerReference
 		expectNoCert bool
@@ -98,13 +104,25 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 		{
 			name:         "own issued Secret",
 			spec:         certManagerSpec,
+			cert:         certificate(true),
 			secret:       secret(certName),
+			call:         own,
+			expectedRefs: []metav1.OwnerReference{satelliteRef},
+		},
+		{
+			name: "own Secret named in Certificate",
+			spec: certManagerSpec,
+			// For example changed by a user patch.
+			cert:         certificate(true),
+			secret:       secret(certName),
+			secretName:   "patched-tls",
 			call:         own,
 			expectedRefs: []metav1.OwnerReference{satelliteRef},
 		},
 		{
 			name:         "own keeps Certificate reference",
 			spec:         certManagerSpec,
+			cert:         certificate(true),
 			secret:       secret(certName, certRef),
 			call:         own,
 			expectedRefs: []metav1.OwnerReference{certRef, satelliteRef},
@@ -112,6 +130,7 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 		{
 			name:         "own keeps Secret already owned",
 			spec:         certManagerSpec,
+			cert:         certificate(true),
 			secret:       secret(certName, satelliteRef),
 			call:         own,
 			expectedRefs: []metav1.OwnerReference{satelliteRef},
@@ -119,6 +138,7 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 		{
 			name: "own ignores Secret without annotation",
 			spec: certManagerSpec,
+			cert: certificate(true),
 			// For example a Secret created by the user before cert-manager was configured.
 			secret: secret(""),
 			call:   own,
@@ -126,18 +146,36 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 		{
 			name:   "own ignores Secret issued for another Certificate",
 			spec:   certManagerSpec,
+			cert:   certificate(true),
 			secret: secret("linstor-satellite.node2"),
 			call:   own,
 		},
 		{
-			name:   "own ignores Secret without cert-manager",
-			spec:   issuedSecretSpec,
+			name:   "own ignores Certificate not controlled by satellite",
+			spec:   certManagerSpec,
+			cert:   certificate(false),
 			secret: secret(certName),
 			call:   own,
 		},
 		{
+			name:   "own without Certificate",
+			spec:   certManagerSpec,
+			secret: secret(certName),
+			call:   own,
+		},
+		{
+			name: "own before Certificate is pruned after switching from cert-manager",
+			spec: issuedSecretSpec,
+			cert: certificate(true),
+			// Deleted together with the satellite instead of never.
+			secret:       secret(certName),
+			call:         own,
+			expectedRefs: []metav1.OwnerReference{satelliteRef},
+		},
+		{
 			name: "own without issued Secret",
 			spec: certManagerSpec,
+			cert: certificate(true),
 			call: own,
 		},
 		{
@@ -150,19 +188,17 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 			expectNoCert: true,
 		},
 		{
-			name:         "delete keeps Certificate not controlled by satellite",
-			spec:         certManagerSpec,
-			cert:         certificate(false),
-			secret:       secret(certName),
-			call:         deleteCert,
-			expectedRefs: []metav1.OwnerReference{satelliteRef},
+			name:   "delete keeps Certificate not controlled by satellite",
+			spec:   certManagerSpec,
+			cert:   certificate(false),
+			secret: secret(certName),
+			call:   deleteCert,
 		},
 		{
-			name:         "delete without Certificate",
-			spec:         certManagerSpec,
-			secret:       secret(certName),
-			call:         deleteCert,
-			expectedRefs: []metav1.OwnerReference{satelliteRef},
+			name:   "delete without Certificate",
+			spec:   certManagerSpec,
+			secret: secret(certName),
+			call:   deleteCert,
 		},
 	}
 
@@ -180,6 +216,17 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 
 			lsat := sat.DeepCopy()
 			lsat.Spec = tcase.spec
+
+			name := secretName
+			if tcase.secretName != "" {
+				name = tcase.secretName
+				if tcase.cert != nil {
+					tcase.cert.Spec.SecretName = name
+				}
+				if tcase.secret != nil {
+					tcase.secret.Name = name
+				}
+			}
 
 			var initial []client.Object
 			if tcase.cert != nil {
@@ -207,7 +254,7 @@ func TestInternalTLSSecretOwner(t *testing.T) {
 			}
 
 			var actual corev1.Secret
-			err = cl.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secretName}, &actual)
+			err = cl.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &actual)
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tcase.expectedRefs, actual.OwnerReferences)
 		})
