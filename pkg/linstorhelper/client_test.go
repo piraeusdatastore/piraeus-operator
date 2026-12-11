@@ -263,13 +263,13 @@ func testTlsConfig(t *testing.T) (*tls.Config, map[string][]byte) {
 	pemKey := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
 
 	return &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			RootCAs:      caPool,
-		}, map[string][]byte{
-			"ca.crt":  pemCert,
-			"tls.key": pemKey,
-			"tls.crt": pemCert,
-		}
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      caPool,
+	}, map[string][]byte{
+		"ca.crt":  pemCert,
+		"tls.key": pemKey,
+		"tls.crt": pemCert,
+	}
 }
 
 func TestCreateOrUpdateNode(t *testing.T) {
