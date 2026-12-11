@@ -103,7 +103,8 @@ spec:
         - name: usr-src
           $patch: delete
         - name: etc-lvm
-          hostPath: null
+          hostPath:
+            $patch: delete
           configMap:
             name: talos-lvm-config
         - name: etc-lvm-backup
