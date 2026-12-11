@@ -40,7 +40,7 @@ kubeRbacProxy:
   image:
     repository: gcr.io/kubebuilder/kube-rbac-proxy
     pullPolicy: IfNotPresent
-    tag: v0.13.1
+    tag: v0.23.1
   options:
     logtostderr: "true"
     v: 0
