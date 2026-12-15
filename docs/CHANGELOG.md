@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `apiTLS.restrictPlainHTTPToLoopback` to offer HTTPS-only access to the LINSTOR Controller from other Pods.
 - Add the Helm chart values `tls.caBundle`, `tls.certificate` and `tls.key` to set a fixed webhook certificate, or
   only the CA of a Secret created outside the chart, so `helm template` and Argo CD render the same output every time.
 
