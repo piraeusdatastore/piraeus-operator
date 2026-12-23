@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fix the dead link to the v1 to v2 upgrade guide in the Helm chart's "Refusing to upgrade from v1 deployment" error.
 - Delete the Secret cert-manager issues for satellite internal TLS together with the LinstorSatellite.
+- Apply the Helm chart value `serviceAccount.annotations` to the ServiceAccount of the operator.
 
 ## [v2.12.1] - 2026-10-28
 
