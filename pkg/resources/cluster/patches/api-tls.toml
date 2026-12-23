@@ -1,0 +1,9 @@
+[https]
+  enabled = true
+  keystore = "/etc/linstor/https/keystore.jks"
+  keystore_password = "linstor"
+  truststore = "/etc/linstor/https/truststore.jks"
+  truststore_password = "linstor"
+
+[db]
+  connection_url = "k8s"

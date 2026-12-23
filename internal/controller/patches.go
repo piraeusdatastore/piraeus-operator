@@ -157,8 +157,16 @@ func ClusterNFSServerNodeAffinityPatch(affinity *corev1.NodeSelector) ([]kusttyp
 		})
 }
 
-func ClusterApiTLSPatch(apiSecretName, clientSecretName string, caRef *piraeusiov1.CAReference) ([]kusttypes.Patch, error) {
-	return render(
+func ClusterApiTLSPatch(apiSecretName, clientSecretName string, caRef *piraeusiov1.CAReference, restrictPlainHTTPToLoopback bool) ([]kusttypes.Patch, error) {
+	config, err := cluster.Resources.ReadFile("patches/api-tls.toml")
+	if err != nil {
+		return nil, err
+	}
+	if restrictPlainHTTPToLoopback {
+		config = append(config, "\n[http]\n  listen_addr = \"127.0.0.1\"\n"...)
+	}
+
+	patches, err := render(
 		cluster.Resources,
 		"patches/api-tls.yaml",
 		map[string]any{
@@ -166,7 +174,17 @@ func ClusterApiTLSPatch(apiSecretName, clientSecretName string, caRef *piraeusio
 			"LINSTOR_API_TLS_CA_PROJECTION":        caRef.ToVolumeProjection(apiSecretName),
 			"LINSTOR_API_TLS_CLIENT_SECRET_NAME":   clientSecretName,
 			"LINSTOR_API_TLS_CLIENT_CA_PROJECTION": caRef.ToVolumeProjection(clientSecretName),
+			"LINSTOR_CONTROLLER_CONFIG":            string(config),
 		})
+	if err != nil || !restrictPlainHTTPToLoopback {
+		return patches, err
+	}
+
+	loopback, err := render(cluster.Resources, "patches/api-tls-loopback.yaml", nil)
+	if err != nil {
+		return nil, err
+	}
+	return append(patches, loopback...), nil
 }
 
 func ClusterControllerCertRotationPatch() ([]kusttypes.Patch, error) {
