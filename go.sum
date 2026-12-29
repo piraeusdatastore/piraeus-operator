@@ -58,8 +58,8 @@ github.com/go-openapi/swag/cmdutils v0.30.1 h1:Rhk9EljFh7HfdFHFlsSPM1kC9mR5MrUuJ
 github.com/go-openapi/swag/cmdutils v0.30.1/go.mod h1:XziaSVzYqkDvpWXzASfWajw2YvJrLscq610O2XiyqJw=
 github.com/go-openapi/swag/conv v0.31.0 h1:QLGtOhf92pJIiKinVcHLiXJlDCxuXM+5tKxzyYmRwCw=
 github.com/go-openapi/swag/conv v0.31.0/go.mod h1:Xi6Ldq13GYlZPVAWY0T4HkVJ838WWiSC7CKDn4Vx7T0=
-github.com/go-openapi/swag/fileutils v0.29.3 h1:p+4vok5vLSAO4D59z2pF/jDTh3cm0QyOjfJ2mzwwh7s=
-github.com/go-openapi/swag/fileutils v0.29.3/go.mod h1:QuX/4l/zjt26j94viIATatgVnCCrdxwd7JRBUOm2cyw=
+github.com/go-openapi/swag/fileutils v0.31.0 h1:zQWckjXB4/fVFiq7wxN4O1njbMPMGN0o8ZCAGiAl3rM=
+github.com/go-openapi/swag/fileutils v0.31.0/go.mod h1:JXMgLRjQoCzNrjL5FMkIeJjP7DNkF6ODr6pG9vwk61Q=
 github.com/go-openapi/swag/jsonutils v0.31.0 h1:i+8GBCo9DEjIYX5pGkrX/jY7uWmGmzog+pZVEmApTe4=
 github.com/go-openapi/swag/jsonutils v0.31.0/go.mod h1:bUeBuRRDf5HjyWP6TJuwOj/KSCEHYEDebOfMtvbtVno=
 github.com/go-openapi/swag/jsonutils/fixtures_test v0.31.0 h1:hMIzBDv5lhG6WCHp0wjxljCHSD2VIIFKZgoMjTONpvY=
