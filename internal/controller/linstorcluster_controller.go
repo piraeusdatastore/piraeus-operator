@@ -432,7 +432,7 @@ func (r *LinstorClusterReconciler) kustomizeControllerResources(lcluster *piraeu
 		apiSecretName := lcluster.Spec.ApiTLS.GetApiSecretName()
 		clientSecretName := lcluster.Spec.ApiTLS.GetClientSecretName()
 
-		p, err := ClusterApiTLSPatch(apiSecretName, clientSecretName, lcluster.Spec.ApiTLS.CAReference)
+		p, err := ClusterApiTLSPatch(apiSecretName, clientSecretName, lcluster.Spec.ApiTLS.CAReference, lcluster.Spec.ApiTLS.RestrictPlainHTTPToLoopback)
 		if err != nil {
 			return nil, err
 		}

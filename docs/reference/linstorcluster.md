@@ -515,6 +515,16 @@ to let the operator create the required secrets.
 If the referenced secret does not contain a `ca.crt` certificate of a certificate authority, a `caReference` pointing
 to a secondary `Secret` or `ConfigMap` resource can be configured.
 
+Set `restrictPlainHTTPToLoopback: true` under `apiTLS` to bind the LINSTOR Controller's plain HTTP listener on port
+3370 to `127.0.0.1` and remove that port from its Service. The startup and liveness probes still use the local
+`/health` endpoint. Clients outside the Controller's network namespace use the `secure-api` Service port (3371) with
+HTTPS and a client certificate. By default, the plain HTTP listener remains reachable and serves `/health` and
+`/metrics`, while `/v1` and `/ui` redirect to HTTPS.
+
+If you use the [monitoring example](../how-to/monitoring.md), change its LINSTOR Controller `ServiceMonitor` endpoint
+to `scheme: https` and `port: secure-api` before enabling the option. Configure `tlsConfig` with the controller's CA,
+its Service DNS name as `serverName`, and a client certificate and key trusted by LINSTOR.
+
 #### Example
 
 This example creates a manually provisioned TLS secret and references it in the

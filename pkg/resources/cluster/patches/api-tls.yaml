@@ -67,16 +67,7 @@
         certfile    = /etc/linstor/client/tls.crt
         keyfile     = /etc/linstor/client/tls.key
 
-      linstor.toml: |
-        [https]
-          enabled = true
-          keystore = "/etc/linstor/https/keystore.jks"
-          keystore_password = "linstor"
-          truststore = "/etc/linstor/https/truststore.jks"
-          truststore_password = "linstor"
-
-        [db]
-          connection_url = "k8s"
+      linstor.toml: $LINSTOR_CONTROLLER_CONFIG
 - target:
     version: v1
     kind: Service

@@ -185,6 +185,11 @@ spec:
                       NFSServerSecretName references a secret holding the TLS key and certificate used by the NFS Server to query
                       the cluster state. Defaults to "linstor-csi-nfs-server-tls".
                     type: string
+                  restrictPlainHTTPToLoopback:
+                    description: |-
+                      RestrictPlainHTTPToLoopback keeps the Controller's plain HTTP listener available only inside its pod.
+                      Other pods must use HTTPS. Defaults to false.
+                    type: boolean
                 type: object
               controller:
                 description: Controller controls the deployment of the LINSTOR Controller

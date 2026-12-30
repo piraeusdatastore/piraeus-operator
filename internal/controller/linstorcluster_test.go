@@ -591,6 +591,8 @@ var _ = Describe("LinstorCluster controller", func() {
 
 			container := GetContainer(controllerDeployment.Spec.Template.Spec.Containers, "linstor-controller")
 			g.Expect(container).NotTo(BeNil())
+			g.Expect(container.StartupProbe).NotTo(BeNil())
+			g.Expect(container.StartupProbe.HTTPGet).NotTo(BeNil())
 			g.Expect(container.LivenessProbe).NotTo(BeNil())
 			g.Expect(container.LivenessProbe.HTTPGet).To(BeNil())
 			g.Expect(container.LivenessProbe.Exec).NotTo(BeNil())
@@ -749,6 +751,74 @@ var _ = Describe("LinstorCluster controller", func() {
 			linstorWaitNodeOnline := GetContainer(csiNodeDaemonSet.Spec.Template.Spec.InitContainers, "linstor-wait-node-online")
 			envCheck(g, linstorWaitNodeOnline, "my-nfs-server-tls")
 		}).Should(Succeed())
+	})
+
+	It("restricts the Controller's plain HTTP listener to loopback when requested", func(ctx context.Context) {
+		cluster := &piraeusiov1.LinstorCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "default"},
+			Spec: piraeusiov1.LinstorClusterSpec{
+				ApiTLS: &piraeusiov1.LinstorClusterApiTLS{},
+			},
+		}
+		Expect(k8sClient.Create(ctx, cluster)).To(Succeed())
+		DeferCleanup(func(ctx context.Context) {
+			Expect(k8sClient.Delete(ctx, cluster)).To(Succeed())
+		})
+
+		key := types.NamespacedName{Namespace: Namespace, Name: "linstor-controller"}
+		configKey := types.NamespacedName{Namespace: Namespace, Name: "linstor-controller-config"}
+		checkDefault := func(g Gomega) {
+			var deployment appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, key, &deployment)).To(Succeed())
+			container := GetContainer(deployment.Spec.Template.Spec.Containers, "linstor-controller")
+			g.Expect(container).NotTo(BeNil())
+			g.Expect(container.StartupProbe).NotTo(BeNil())
+			g.Expect(container.StartupProbe.HTTPGet).NotTo(BeNil())
+			g.Expect(container.StartupProbe.Exec).To(BeNil())
+
+			var service corev1.Service
+			g.Expect(k8sClient.Get(ctx, key, &service)).To(Succeed())
+			g.Expect(service.Spec.Ports).To(ConsistOf(HaveField("Name", "api"), HaveField("Name", "secure-api")))
+
+			var config corev1.ConfigMap
+			g.Expect(k8sClient.Get(ctx, configKey, &config)).To(Succeed())
+			g.Expect(config.Data["linstor.toml"]).To(ContainSubstring("[https]"))
+			g.Expect(config.Data["linstor.toml"]).NotTo(ContainSubstring("[http]"))
+		}
+		setLoopback := func(enabled bool) {
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cluster), cluster)).To(Succeed())
+			previous := cluster.DeepCopy()
+			cluster.Spec.ApiTLS.RestrictPlainHTTPToLoopback = enabled
+			Expect(k8sClient.Patch(ctx, cluster, client.MergeFrom(previous))).To(Succeed())
+		}
+
+		Eventually(checkDefault).Should(Succeed())
+		setLoopback(true)
+		Eventually(func(g Gomega) {
+			var deployment appsv1.Deployment
+			g.Expect(k8sClient.Get(ctx, key, &deployment)).To(Succeed())
+			container := GetContainer(deployment.Spec.Template.Spec.Containers, "linstor-controller")
+			g.Expect(container).NotTo(BeNil())
+			g.Expect(container.StartupProbe).NotTo(BeNil())
+			g.Expect(container.StartupProbe.HTTPGet).To(BeNil())
+			g.Expect(container.StartupProbe.Exec).NotTo(BeNil())
+			g.Expect(container.StartupProbe.Exec.Command).To(Equal([]string{"curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3370/health"}))
+			g.Expect(container.LivenessProbe).NotTo(BeNil())
+			g.Expect(container.LivenessProbe.Exec).NotTo(BeNil())
+			g.Expect(container.LivenessProbe.Exec.Command).To(ContainElement(ContainSubstring("compare_cert /etc/linstor/https-pem")))
+
+			var service corev1.Service
+			g.Expect(k8sClient.Get(ctx, key, &service)).To(Succeed())
+			g.Expect(service.Spec.Ports).To(ConsistOf(HaveField("Name", "secure-api")))
+
+			var config corev1.ConfigMap
+			g.Expect(k8sClient.Get(ctx, configKey, &config)).To(Succeed())
+			g.Expect(config.Data["linstor.toml"]).To(ContainSubstring("[http]\n  listen_addr = \"127.0.0.1\"\n"))
+			g.Expect(config.Data["linstor.toml"]).To(ContainSubstring("[https]"))
+		}).Should(Succeed())
+
+		setLoopback(false)
+		Eventually(checkDefault).Should(Succeed())
 	})
 })
 

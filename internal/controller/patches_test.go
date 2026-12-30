@@ -205,7 +205,7 @@ func TestPatches(t *testing.T) {
 		{
 			name: "ClusterApiTLSPatch",
 			call: func() ([]kusttypes.Patch, error) {
-				return controller.ClusterApiTLSPatch("apiSecret", "clientSecret", nil)
+				return controller.ClusterApiTLSPatch("apiSecret", "clientSecret", nil, false)
 			},
 		},
 		{

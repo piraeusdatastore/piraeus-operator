@@ -177,6 +177,11 @@ type LinstorClusterApiTLS struct {
 	// If not set, the TLS secret is expected to contain a "ca.crt" containing the CA certificate.
 	//+kubebuilder:validation:Optional
 	CAReference *CAReference `json:"caReference,omitempty"`
+
+	// RestrictPlainHTTPToLoopback keeps the Controller's plain HTTP listener available only inside its pod.
+	// Other pods must use HTTPS. Defaults to false.
+	//+kubebuilder:validation:Optional
+	RestrictPlainHTTPToLoopback bool `json:"restrictPlainHTTPToLoopback,omitempty"`
 }
 
 func (l *LinstorClusterApiTLS) GetApiSecretName() string {
